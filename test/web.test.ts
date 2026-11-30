@@ -183,6 +183,22 @@ test("outcomes appear only when the daily data has them", () => {
   assert.doesNotMatch(none, /マージされた PR/);
 });
 
+test("the cost says when some responses had no price", () => {
+  const d = day("2026-11-30", 2, 2, 1000);
+  d.totals.unpricedResponses = 3;
+  const model = buildModel({ load: loaded(d), today: "2026-11-30", range: 14, initiatives: [] });
+  assert.equal(model.totals.unpricedResponses, 3);
+  const html = renderPage(model);
+  assert.match(html, /\$0\.02 以上/);
+  assert.match(html, /価格表に無いモデルの応答が 3 件/);
+  assert.doesNotMatch(
+    renderPage(
+      buildModel({ load: loaded(day("2026-11-30", 2, 2, 1000)), today: "2026-11-30", range: 14, initiatives: [] }),
+    ),
+    /以上|価格表に無い/,
+  );
+});
+
 test("days after today are ignored, also when deciding what an outcome is", () => {
   const model = buildModel({
     load: loaded(
@@ -251,9 +267,18 @@ test("loadDaily reads daily files from a date on and reports broken ones", () =>
   writeFileSync(join(dir, "daily", "2026-11-30.json"), "{not json");
   writeFileSync(join(dir, "daily", "2026-11-28.json"), JSON.stringify({ schemaVersion: 99 }));
   writeFileSync(join(dir, "daily", "notes.txt"), "ignored");
+  const noTokens = day("2026-11-27", 1, 1, null);
+  delete (noTokens.totals as Partial<Metrics>).tokens;
+  writeFileSync(join(dir, "daily", "2026-11-27.json"), JSON.stringify(noTokens));
+  const badProject = day("2026-11-26", 1, 1, null);
+  badProject.projects["/x"] = { interventions: 1 } as Metrics;
+  writeFileSync(join(dir, "daily", "2026-11-26.json"), JSON.stringify(badProject));
+  writeFileSync(join(dir, "daily", "2026-11-25.json"), "null");
   const r = loadDaily(dir, "2026-11-10");
   assert.deepEqual([...r.days.keys()], ["2026-11-29"]);
-  assert.equal(r.problems.length, 2);
+  assert.equal(r.problems.length, 5);
+  assert.match(r.problems.join("\n"), /2026-11-27\.json: missing or malformed totals/);
+  assert.match(r.problems.join("\n"), /2026-11-26\.json: missing or malformed projects\["\/x"\]/);
   assert.match(r.problems.join("\n"), /2026-11-28\.json: unsupported schemaVersion 99/);
   assert.match(r.problems.join("\n"), /2026-11-30\.json/);
 });

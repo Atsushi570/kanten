@@ -40,8 +40,13 @@ export function loadDaily(dataDir: string, from: string | null): LoadResult {
     if (date === undefined || (from !== null && date < from)) continue;
     try {
       const d = JSON.parse(readFileSync(join(dir, name), "utf8")) as DailyFile;
-      if (d.schemaVersion !== DAILY_SCHEMA_VERSION || typeof d.totals !== "object" || d.totals === null) {
-        problems.push(`${name}: unsupported schemaVersion ${JSON.stringify(d.schemaVersion)}`);
+      if (d?.schemaVersion !== DAILY_SCHEMA_VERSION) {
+        problems.push(`${name}: unsupported schemaVersion ${JSON.stringify(d?.schemaVersion)}`);
+        continue;
+      }
+      const broken = brokenPart(d);
+      if (broken !== null) {
+        problems.push(`${name}: missing or malformed ${broken}`);
         continue;
       }
       days.set(date, d);
@@ -50,6 +55,45 @@ export function loadDaily(dataDir: string, from: string | null): LoadResult {
     }
   }
   return { days, problems };
+}
+
+/**
+ * The parts of a daily file the screen reads, checked so that one damaged or hand-edited file is listed
+ * as a problem instead of breaking the whole page. Returns the first bad part, or null.
+ */
+function brokenPart(d: DailyFile): string | null {
+  if (!isMetrics(d.totals)) return "totals";
+  if (!isRecord(d.projects)) return "projects";
+  for (const [k, m] of Object.entries(d.projects)) if (!isMetrics(m)) return `projects[${JSON.stringify(k)}]`;
+  if (d.outcomes !== undefined && d.outcomes !== null && !isRecord(d.outcomes)) return "outcomes";
+  return null;
+}
+
+function isMetrics(m: unknown): m is Metrics {
+  if (!isRecord(m)) return false;
+  const counts = (o: unknown) => isRecord(o) && Object.values(o).every((v) => typeof v === "number");
+  return (
+    typeof m.interventions === "number" &&
+    typeof m.costUsd === "number" &&
+    counts(m.byCategory) &&
+    (m.byWorkType === undefined ||
+      (isRecord(m.byWorkType) &&
+        Object.values(m.byWorkType).every(
+          (w) => isRecord(w) && typeof w.interventions === "number" && counts(w.byCategory),
+        ))) &&
+    Array.isArray(m.byHour) &&
+    m.byHour.every((v) => typeof v === "number") &&
+    isRecord(m.wait) &&
+    typeof m.wait.count === "number" &&
+    typeof m.wait.away === "number" &&
+    isRecord(m.tokens) &&
+    typeof m.tokens.total === "number" &&
+    (m.unpricedResponses === undefined || typeof m.unpricedResponses === "number")
+  );
+}
+
+function isRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
 }
 
 /** Categories in the order of the legend and the stack, bottom first. Their colors follow this order. */
@@ -78,6 +122,7 @@ export interface DayBar {
   interventions: number;
   tokens: number;
   costUsd: number;
+  unpricedResponses: number;
   outcomes: number | null;
 }
 
@@ -121,7 +166,15 @@ export interface Model {
   projects: ProjectRow[];
   workTypes: WorkTypeRow[];
   outcomes: OutcomeTotals | null;
-  totals: { interventions: number; tokens: number; costUsd: number; pushback: number; outcomes: number | null };
+  totals: {
+    interventions: number;
+    tokens: number;
+    costUsd: number;
+    /** Responses of models missing from the price table. Their cost is not in `costUsd`. */
+    unpricedResponses: number;
+    pushback: number;
+    outcomes: number | null;
+  };
   initiatives: Initiative[];
   problems: string[];
 }
@@ -174,6 +227,7 @@ export function buildModel(input: {
       interventions: d?.totals.interventions ?? 0,
       tokens: d?.totals.tokens.total ?? 0,
       costUsd: d?.totals.costUsd ?? 0,
+      unpricedResponses: d?.totals.unpricedResponses ?? 0,
       outcomes: hasOutcomes ? outcomeOf(d) : null,
     };
   });
@@ -288,6 +342,7 @@ export function buildModel(input: {
       interventions: sum((b) => b.interventions),
       tokens: sum((b) => b.tokens),
       costUsd: round(sum((b) => b.costUsd)),
+      unpricedResponses: sum((b) => b.unpricedResponses),
       pushback: sum((b) => b.byCategory.pushback ?? 0),
       outcomes: totalOutcomes,
     },

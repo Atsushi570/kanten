@@ -320,7 +320,7 @@ function tokenChart(model: Model): string {
   const t = model.totals;
   const facts = [
     ["合計", `${fmtTokens(t.tokens)} トークン`],
-    ["費用の見積もり", fmtUsd(t.costUsd)],
+    ["費用の見積もり", t.unpricedResponses > 0 ? `${fmtUsd(t.costUsd)} 以上` : fmtUsd(t.costUsd)],
     ["介入 1 回あたり", t.interventions === 0 ? "—" : `${fmtTokens(t.tokens / t.interventions)} トークン`],
   ];
   if (t.outcomes !== null) {
@@ -336,6 +336,11 @@ function tokenChart(model: Model): string {
   return `<section class="card" aria-labelledby="h-tok">
 <h2 id="h-tok">トークンの推移（日ごと）</h2>
 <dl class="facts">${facts.map(([k, v]) => `<div><dt>${esc(k as string)}</dt><dd>${esc(v as string)}</dd></div>`).join("")}</dl>
+${
+  t.unpricedResponses > 0
+    ? `<p class="note">価格表に無いモデルの応答が ${t.unpricedResponses} 件あり、その分は費用の見積もりに入っていない。</p>`
+    : ""
+}
 ${barPlot(model.bars, scale, cols, model.initiatives, fmtTokens)}
 ${initiativeList(model.initiatives)}
 ${table}
