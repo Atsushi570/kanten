@@ -881,10 +881,10 @@ const FAVICON = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><re
 const CSS = `
 :root{color-scheme:light;--bg:#ffffff;--surface:#ffffff;--surface-2:#eef0f3;--text:#1f2633;--text-2:#5b6472;--line:#dde1e6;
 --s1:#257de0;--s2:#f47230;--s3:#00b894;--s4:#f2a600;--s5:#ee7fac;--s6:#008a17;--s7:#6a4ce2;--s8:#ec4647;--neutral:#a3a3a3;
---seq:#257de0;--h1:#cce3fd;--h2:#9dc8f7;--h3:#6aabf1;--h4:#2370cd;--h5:#0f4a96;--good:#006c10;--bad:#b42324}
+--seq:#257de0;--h1:#84b9f3;--h2:#519ced;--h3:#2370cd;--h4:#1757ac;--h5:#0e3d7e;--good:#006c10;--bad:#b42324}
 @media (prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#151a21;--surface:#151a21;--surface-2:#222a33;--text:#e6e9ee;--text-2:#9aa3b0;--line:#2c333d;
 --s1:#338ced;--s2:#e76624;--s3:#00a888;--s4:#d28e05;--s5:#e24d8b;--s6:#0aac23;--s7:#9887ef;--s8:#eb6263;--neutral:#6b6b6b;
---seq:#338ced;--h1:#0e3d7e;--h2:#1757ac;--h3:#2370cd;--h4:#519ced;--h5:#9dc8f7;--good:#4cc45f;--bad:#f07a7b}}
+--seq:#338ced;--h1:#1757ac;--h2:#2370cd;--h3:#519ced;--h4:#84b9f3;--h5:#cce3fd;--good:#4cc45f;--bad:#f07a7b}}
 *{box-sizing:border-box}
 body{margin:0 auto;background:var(--bg);color:var(--text);font:15px/1.7 "BIZ UDPGothic","Hiragino Sans","Noto Sans JP","Noto Sans CJK JP",system-ui,sans-serif;padding:24px 24px 32px;max-width:1200px}
 @media (max-width:540px){body{padding:16px}}
