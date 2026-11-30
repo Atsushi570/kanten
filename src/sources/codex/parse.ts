@@ -22,6 +22,11 @@ export interface CodexParseState {
   pending: { turnId: string; ts: string; waitMs: number | null } | null;
   /** The file has per-response records, so the running token counts are not needed. */
   hasRecords: boolean;
+  /**
+   * Responses made from running token counts in the current turn. They are kept until the turn
+   * ends, because a per-response record later in the same turn makes them duplicates.
+   */
+  running: ResponseEvent[];
   /** Thread total of the last token count used, to skip repeats. */
   lastTotal: number | null;
 }
@@ -35,6 +40,7 @@ export const INITIAL_CODEX_STATE: CodexParseState = {
   lastEnd: null,
   pending: null,
   hasRecords: false,
+  running: [],
   lastTotal: null,
 };
 
@@ -141,7 +147,6 @@ export class CodexParser {
       }
       case "token_count": {
         // Older files have only these running counts. Files with per-response records repeat them here.
-        // One that came before the first record is dropped when the day is counted; see dropRunningCounts.
         if (this.state.hasRecords) return null;
         const info = obj(p.info);
         const last = obj(info?.last_token_usage);
@@ -151,7 +156,11 @@ export class CodexParser {
           if (total === this.state.lastTotal) return null;
           this.state.lastTotal = total;
         }
-        return [this.#response(`codex:${base.sessionId}:running:${ts}`, null, last, ts)];
+        this.state.running = [
+          ...this.state.running,
+          this.#response(`codex:${base.sessionId}:running:${ts}`, null, last, ts),
+        ];
+        return null;
       }
       default:
         return null;
@@ -160,6 +169,7 @@ export class CodexParser {
 
   #record(p: Row, ts: string): KantenEvent[] | null {
     this.state.hasRecords = true;
+    this.state.running = [];
     const usage = obj(p.usage);
     if (!usage || this.#base(ts) === null) return null;
     const responseId = str(p.response_id);
@@ -167,11 +177,16 @@ export class CodexParser {
     return [this.#response(id, responseId, usage, ts)];
   }
 
-  /** A turn whose user message never came is still a person's turn. */
+  /**
+   * At the end of a turn (or the start of the next): a turn whose user message never came is still
+   * a person's turn, and the running counts of a turn without records are the responses.
+   */
   #flush(): KantenEvent[] {
-    const pending = this.state.pending;
+    const out: KantenEvent[] = this.state.pending === null ? [] : [this.#intervention(this.state.pending)];
+    out.push(...this.state.running);
     this.state.pending = null;
-    return pending === null ? [] : [this.#intervention(pending)];
+    this.state.running = [];
+    return out;
   }
 
   #intervention(pending: { turnId: string; ts: string; waitMs: number | null }): KantenEvent {

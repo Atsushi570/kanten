@@ -125,7 +125,7 @@ Codex のログも同じ出来事に直して同じファイルに追記する�
 | `turn` | `task_complete` の `duration_ms` | `codex:<スレッド ID>:done:<ターン ID>` |
 | `response` | `token_usage_record`。これが無い古いファイルでは `token_count` の `last_token_usage`（累計が前の行と同じものは捨てる） | `codex:response:<response_id>`（`response_id` が無ければ `codex:<スレッド ID>:record:<時刻>`）、`token_count` からは `codex:<スレッド ID>:running:<時刻>` |
 
-`token_count` から作った応答は、同じスレッドに `token_usage_record` から作った応答が 1 件でもあれば、集計のときに捨てる。`token_usage_record` より前に `token_count` が書かれたファイルで、同じ応答を 2 度数えないためである。
+`token_count` から作った応答は、そのターンが終わるまで `state.json` に持っておく。同じターンに `token_usage_record` が来たら捨て、来なければターンの終わりに出来事として書く。`token_usage_record` より前に `token_count` が書かれたファイルで、同じ応答を 2 度数えないためである。
 
 待ち時間は、同じスレッドの前のターンの `task_complete` から、人が始めた次のターンの `task_started` までである。レビューなどのサブエージェントのスレッド（`session_meta` の `source` が `subagent` を持つ）のターンは、介入にも差し込まれた指示にも数えず、トークンだけを数える。
 
@@ -191,7 +191,7 @@ JSON で書き、`--config` で場所を渡す。渡さなければ `$XDG_CONFIG
 | `orca.command` | `"orca"` | 実行する `orca` のパス |
 | `orca.completedStatuses` | `["completed"]` | 完了とみなすワークスペースの状態 |
 
-ログの読み方や数え方に関わる項目（`pricing`・`dataDir`・`github`・`orca` 以外のすべて）を変えると、次の実行で全部のログを読み直す。そのとき警告を 1 行出す。読み直しでは `events/` と `daily/` を作り直すが、`outcomes/` は消さず、成果だけがある日の日ごとのデータも作り直す。Orca の過去の状態は後から読めないからである。GitHub の設定を変えても、すでに書いた成果は残る。消したいときは `outcomes/` を消す。
+ログの読み方や数え方に関わる項目（`pricing`・`dataDir`・`github`・`orca` 以外のすべて）を変えると、次の実行で全部のログを読み直す。そのとき警告を 1 行出す。読み直しでは `events/` と `daily/` を作り直すが、`outcomes/` は消さず、成果だけがある日の日ごとのデータも作り直す。Orca の過去の状態は後から読めないからである。`github.repos` か `github.excludeRepos` を変えると、すでに書いた PR は今の設定で数え直し、次の検索は 1 回目と同じ日から始める。
 
 ## 終了コード
 

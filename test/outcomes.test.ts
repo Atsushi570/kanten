@@ -95,6 +95,7 @@ function githubHandlers(): [string, (args: string[]) => unknown][] {
       }),
     ],
     ["head_sha=sha-PR_2", () => ({ workflow_runs: [workflowRun(1, "failure", "2026-11-20T11:00:00Z")] })],
+    ["head_sha=sha-PR_3", () => ({ workflow_runs: [] })],
     ["head_sha=sha-PR_4", () => ({ workflow_runs: [] })],
   ];
 }
@@ -160,7 +161,11 @@ test("GitHub: a failing gh fails the source and the run, and the rest is still w
   const state = JSON.parse(readFileSync(join(config.dataDir, "state.json"), "utf8"));
   assert.equal(state.lastRun.sources.github.ok, false);
   assert.equal(state.lastRun.sources.orca.ok, true);
-  assert.equal(state.sources.github, undefined, "a failed run must not move the start of the next search");
+  assert.equal(
+    state.sources.github.fetchedThrough,
+    undefined,
+    "a failed run must not move the start of the next search",
+  );
   assert.deepEqual(daily(config, "2026-11-22").outcomes?.orca?.items, { total: 0, byStatus: {} });
 });
 
@@ -324,4 +329,18 @@ test("GitHub: Actions runs are read page by page", async () => {
   assert.equal(events.length, 1); // found by both searches, kept once
   assert.equal(events[0]?.checkToMergeMs, 3_600_000);
   assert.equal(calls.filter((a) => a[1]?.includes("actions/runs")).length, 2);
+});
+
+test("GitHub: changing the repositories recounts written merges and starts the search over", async () => {
+  const config = setup({ github: { enabled: true, lookbackDays: 7 } });
+  const { run, calls } = fakeRun(githubHandlers());
+  await collect(config, { runCommand: run, now: () => new Date("2026-11-22T00:00:00Z") });
+  assert.equal(daily(config, "2026-11-20").outcomes?.github?.mergedPrs, 3);
+
+  const narrowed = { ...config, github: { ...config.github, excludeRepos: ["made-up/excluded"] } };
+  calls.length = 0;
+  const result = await collect(narrowed, { runCommand: run, now: () => new Date("2026-11-23T00:00:00Z") });
+  assert.ok(calls.some((a) => a.includes("q=is:pr is:merged author:@me merged:>=2026-11-16")));
+  assert.deepEqual(result.days, ["2026-11-20", "2026-11-21"]);
+  assert.equal(daily(config, "2026-11-20").outcomes?.github?.mergedPrs, 2);
 });

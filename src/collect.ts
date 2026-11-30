@@ -22,8 +22,11 @@ interface State {
   sources: {
     "claude-code": { files: Record<string, FileState> };
     codex?: { files: Record<string, CodexFileState> };
-    /** The UTC date of the last run that read GitHub without an error. */
-    github?: { fetchedThrough: string };
+    /**
+     * The UTC date of the last run that read GitHub without an error, and the repositories it was
+     * asked about. When those change, the search starts over.
+     */
+    github?: { fetchedThrough?: string; scope?: string };
     orca?: OrcaState;
   };
   lastRun?: { at: string; sources: Record<string, SourceRun> };
@@ -147,10 +150,15 @@ export async function collect(config: Config, opts: CollectOptions = {}): Promis
 
   const outcomes: OutcomeEvent[] = [];
   const outcomeSources: OutcomeSource[] = [];
+  const ghScope = JSON.stringify({ repos: config.github.repos, excludeRepos: config.github.excludeRepos });
+  // Merges already written are filtered by the repositories when counted, so every day with outcomes is redone.
+  let rewriteOutcomeDays = rebuilt;
   if (config.github.enabled) {
     outcomeSources.push("github");
     const today = now.toISOString().slice(0, 10);
-    const last = state.sources.github?.fetchedThrough;
+    const scopeChanged = state.sources.github !== undefined && state.sources.github.scope !== ghScope;
+    if (scopeChanged) rewriteOutcomeDays = true;
+    const last = scopeChanged ? undefined : state.sources.github?.fetchedThrough;
     // Two days back from the last run, for merges that GitHub's search shows late.
     const from = last ? addDays(last, -2) : (keepFrom ?? addDays(today, -config.github.lookbackDays));
     const errors: string[] = [];
@@ -162,7 +170,8 @@ export async function collect(config: Config, opts: CollectOptions = {}): Promis
     } catch (err) {
       errors.push((err as Error).message);
     }
-    if (errors.length === 0) state.sources.github = { fetchedThrough: today };
+    const fetchedThrough = errors.length === 0 ? today : last;
+    state.sources.github = { ...(fetchedThrough ? { fetchedThrough } : {}), scope: ghScope };
     runs.github = { ok: errors.length === 0, errors, newEvents: events.length };
     outcomes.push(...events);
   }
@@ -187,7 +196,7 @@ export async function collect(config: Config, opts: CollectOptions = {}): Promis
     ...new Set([
       ...affectedDays(dataDir, logEvents, tz),
       // After a rebuild, days that have only outcomes have to be written again too.
-      ...(rebuilt ? allOutcomes(dataDir) : newOutcomes).map((e) => localDateHour(e.ts, tz).date),
+      ...(rewriteOutcomeDays ? allOutcomes(dataDir) : newOutcomes).map((e) => localDateHour(e.ts, tz).date),
     ]),
   ]
     .sort()
@@ -205,7 +214,14 @@ export async function collect(config: Config, opts: CollectOptions = {}): Promis
       const daily = aggregateDay(
         day,
         around.flatMap((d) => readJsonl<KantenEvent>(eventsFile(dataDir, d))),
-        { timezone: tz, awayThresholdMinutes: config.awayThresholdMinutes, pricing, isExcluded, outcomeSources },
+        {
+          timezone: tz,
+          awayThresholdMinutes: config.awayThresholdMinutes,
+          pricing,
+          isExcluded,
+          outcomeSources,
+          includeRepo: repoFilter(config.github.repos, config.github.excludeRepos),
+        },
         around.flatMap((d) => readJsonl<OutcomeEvent>(outcomesFile(dataDir, d))),
       );
       writeAtomic(join(dataDir, "daily", `${day}.json`), `${JSON.stringify(daily, null, 2)}\n`);
@@ -290,6 +306,16 @@ function appendEvents(dataDir: string, events: KantenEvent[]): void {
   }
   if (byDay.size > 0) mkdirSync(join(dataDir, "events"), { recursive: true });
   for (const [day, lines] of byDay) appendFileSync(eventsFile(dataDir, day), `${lines.join("\n")}\n`);
+}
+
+function repoFilter(repos: string[], excludeRepos: string[]): (repo: string) => boolean {
+  const lower = (list: string[]) => new Set(list.map((r) => r.toLowerCase()));
+  const only = lower(repos);
+  const excluded = lower(excludeRepos);
+  return (repo) => {
+    const r = repo.toLowerCase();
+    return (only.size === 0 || only.has(r)) && !excluded.has(r);
+  };
 }
 
 function outcomesFile(dataDir: string, utcDate: string): string {
