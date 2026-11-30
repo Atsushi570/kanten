@@ -15,9 +15,10 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import type { Daily } from "../src/aggregate/daily.ts";
-import type { Classifier } from "../src/classify/index.ts";
+import { type Classifier, unclassified } from "../src/classify/index.ts";
 import { collect } from "../src/collect.ts";
 import { type Config, parseConfig } from "../src/config.ts";
+import { RowParser } from "../src/sources/claude-code/parse.ts";
 
 const FIXTURES = fileURLToPath(new URL("./fixtures/claude-code", import.meta.url));
 const ALPHA = "-work-alpha/sess-a.jsonl";
@@ -188,6 +189,51 @@ test("--since drops earlier days, judged by the events and not by the file's mod
   const result = await collect(config);
   assert.deepEqual(result.days, ["2026-11-14"]);
   assert.equal(daily(config, "2026-11-14").totals.interventions, 1);
+});
+
+test("since does not change the counts of the days it keeps", async () => {
+  const response = (uuid: string, ts: string, requestId: string, sidechain: boolean) =>
+    JSON.stringify({
+      type: "assistant",
+      uuid,
+      sessionId: "sess-n",
+      cwd: "/work/gamma",
+      timestamp: ts,
+      isSidechain: sidechain,
+      requestId,
+      message: { id: "msg_n", model: "claude-sonnet-4-5", stop_reason: "end_turn", usage: { input_tokens: 10 } },
+    });
+  // The parent is on the day before `since`, its subagent copy on the first day.
+  const log = `${response("n1", "2026-11-20T23:59:59.000Z", "req_parent", false)}\n${response("n2", "2026-11-21T00:00:01.000Z", "req_copy", true)}\n`;
+  const all = setup({ timezone: "UTC" });
+  writeFileSync(join(all.logs, "-work-beta/boundary.jsonl"), log);
+  await collect(all.config);
+  const from = setup({ timezone: "UTC", since: "2026-11-21" });
+  writeFileSync(join(from.logs, "-work-beta/boundary.jsonl"), log);
+  const result = await collect(from.config);
+  assert.deepEqual(result.days, ["2026-11-21"]);
+  assert.deepEqual(readdirSync(join(from.config.dataDir, "daily")), ["2026-11-21.json"]);
+  assert.equal(daily(from.config, "2026-11-21").totals.apiResponses, 0);
+  assert.equal(daily(all.config, "2026-11-21").totals.apiResponses, 0);
+});
+
+test("a message from another session is not an interruption, whatever its text", async () => {
+  const parser = new RowParser({
+    injectedPrompts: [],
+    ignoredPrefixes: [],
+    countSdkPrompts: false,
+    classifier: unclassified,
+  });
+  const row = {
+    type: "user",
+    uuid: "p1",
+    sessionId: "sess-p",
+    timestamp: "2026-11-20T10:00:00.000Z",
+    cwd: "/work/gamma",
+    origin: { kind: "peer" },
+    message: { role: "user", content: [{ type: "text", text: "[Request interrupted by user]" }] },
+  };
+  assert.equal(await parser.parse(row, "p1"), null);
 });
 
 test("a subdirectory that cannot be read fails the run; the files beside it are still read", {

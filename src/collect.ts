@@ -70,6 +70,7 @@ export async function collect(config: Config, opts: CollectOptions = {}): Promis
   const tz = config.timezone;
   const since = config.since;
   const cc = config.claudeCode;
+  const keepFrom = since === null ? null : addDays(since, -1);
   const read = await readClaudeCode({
     projectsDirs: cc.projectsDirs,
     files: state.sources["claude-code"].files,
@@ -77,13 +78,14 @@ export async function collect(config: Config, opts: CollectOptions = {}): Promis
     ignoredPrefixes: cc.ignoredPrefixes,
     countSdkPrompts: cc.countSdkPrompts,
     classifier: opts.classifier ?? unclassified,
-    keep: (e) => !isExcluded(e.project) && (since === null || localDateHour(e.ts, tz).date >= since),
+    // The day before `since` is kept too, so that a subagent's copy on the first day can find its parent.
+    keep: (e) => !isExcluded(e.project) && (keepFrom === null || localDateHour(e.ts, tz).date >= keepFrom),
   });
   if (read.malformedLines > 0) warn(`skipped ${read.malformedLines} lines that were not valid JSON`);
 
   appendEvents(dataDir, read.events);
 
-  const days = affectedDays(dataDir, read.events, tz);
+  const days = affectedDays(dataDir, read.events, tz).filter((d) => since === null || d >= since);
   if (days.length > 0) {
     const pricing = await loadPricing({
       fetch: config.pricing.fetch,

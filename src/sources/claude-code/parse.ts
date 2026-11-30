@@ -149,16 +149,16 @@ export class RowParser {
             .filter((b) => b?.type === "text")
             .map((b) => str(b?.text) ?? "")
             .join("\n");
-    if (text.startsWith(INTERRUPT_PREFIX)) return { kind: "interrupt" };
-
     const origin = obj(row.origin);
     const originKind = origin ? str(origin.kind) : null;
     const promptSource = str(row.promptSource);
 
     if (originKind !== null && originKind !== "human") return { kind: "skip" };
-    if (promptSource === "sdk") return this.#candidate(text, this.#opts.countSdkPrompts);
     if (promptSource === "system") return { kind: "skip" };
+    if (promptSource === "sdk") return this.#candidate(text, this.#opts.countSdkPrompts);
     if (originKind === "human") return this.#candidate(text, true);
+    // Claude Code writes the interruption marker without origin.
+    if (text.startsWith(INTERRUPT_PREFIX)) return { kind: "interrupt" };
 
     // Rows without origin: older versions, or text Claude Code added. Decide by how it starts.
     if (text.startsWith("<bash-input>")) return this.#candidate(text, true, "shell");
