@@ -11,7 +11,8 @@
   daily/YYYY-MM-DD.json     日ごとのデータ。画面はこれを読む
   events/YYYY-MM-DD.jsonl   ログから作った出来事。UTC の日付ごとに 1 行 1 件で追記する
   outcomes/YYYY-MM-DD.jsonl GitHub と Orca から読んだ成果。UTC の日付ごとに追記する（有効にしたときだけ）
-  limits/YYYY-MM-DD.jsonl   プランの利用上限の使用率。UTC の日付ごとに追記する。画面はこれも読む
+  limits/<収集元>/YYYY-MM-DD.jsonl
+                            プランの利用上限の使用率。収集元（claude-code・codex）ごとに、UTC の日付ごとに追記する。画面はこれも読む
   state.json                ファイルごとの読み終えた位置、GitHub と Orca を前回どこまで読んだか、前回の実行の結果
   pricing/                  取得した価格表の写し（費用の見積もりと取得を有効にしたときだけ）
 ```
@@ -145,9 +146,9 @@ GitHub と Orca の成果は `outcomes/` に別に置く。型は `src/events.ts
 
 同じ成果（自動実行は同じ実行、ほかは同じ `id`）の最後の行と内容がまったく同じ行は書かない。内容の違う行（読み直した PR のチェックの結果が変わった、自動実行の状態が変わったなど）は足し、後の行を使う。
 
-## プランの利用上限の使用率（`limits/YYYY-MM-DD.jsonl`）
+## プランの利用上限の使用率（`limits/<収集元>/YYYY-MM-DD.jsonl`）
 
-定額のプランの利用上限は、トークン数では公開されていない。エージェントが報告する、5 時間の枠と週の枠に対する使用率だけが分かる。kanten は、その値が変わるたびに 1 行を、読んだ時刻の UTC の日付のファイルに追記する。
+定額のプランの利用上限は、トークン数では公開されていない。エージェントが報告する、5 時間の枠と週の枠に対する使用率だけが分かる。kanten は、その値が変わるたびに 1 行を、収集元のディレクトリの、読んだ時刻の UTC の日付のファイルに追記する。収集元ごとにディレクトリを分けるのは、Codex の分を読み直すときに、statusLine が同時に追記している Claude Code のファイルに触れないためである。
 
 ```jsonc
 {
@@ -163,8 +164,8 @@ GitHub と Orca の成果は `outcomes/` に別に置く。型は `src/events.ts
 
 収集元ごとの読み方は次のとおりである。
 
-- Codex：`codex.enabled` が `true` のとき、`collect` がセッションのログの `token_count` の出来事から `rate_limits` を読む。`primary` と `secondary` のうち、`window_minutes` が 300 のものを 5 時間の枠、10080 のものを週の枠にする。`limit_id` が `codex` 以外の上限は読まない。同じスレッドの前の行と値が同じなら書かない。`id` は `codex:<スレッド ID>:limits:<時刻>` で、同じ `id` の行は 2 度書かない。対象外のプロジェクトのセッションと、`since` より前の分は残さない。読み直しのときは Codex の行を消して、ログから書き直す。この機能より前の版で読み終えたログの使用率は、`kanten collect --rebuild` で読み直すと入る
-- Claude Code：セッションのログに使用率は無い。statusLine のコマンドに渡る JSON の `rate_limits.five_hour`・`rate_limits.seven_day`（`used_percentage` と `resets_at`）を、`kanten statusline-record` が書く。Pro・Max などのプランで、セッションの最初の応答のあとから値が入る。同じ日のファイルの、前の Claude Code の行と値が同じなら書かない。後から読み直せないので、読み直しでも消さない
+- Codex：`codex.enabled` が `true` のとき、`collect` がセッションのログの `token_count` の出来事から `rate_limits` を読む。`primary` と `secondary` のうち、`window_minutes` が 300 のものを 5 時間の枠、10080 のものを週の枠にする。`limit_id` が `codex` 以外の上限は読まない。同じスレッドの前の行と値が同じなら書かない。`id` は `codex:<スレッド ID>:limits:<時刻>` で、同じ `id` の行は 2 度書かない。対象外のプロジェクトのセッションと、`since` より前の分は残さない。読み直しのときは `limits/codex/` を消して、ログから書き直す。この機能より前の版で読み終えたログの使用率は、`kanten collect --rebuild` で読み直すと入る
+- Claude Code：セッションのログに使用率は無い。statusLine のコマンドに渡る JSON の `rate_limits.five_hour`・`rate_limits.seven_day`（`used_percentage` と `resets_at`）を、`kanten statusline-record` が書く。Pro・Max などのプランで、セッションの最初の応答のあとから値が入る。前の Claude Code の行（前の日のファイルのものでもよい）と値が同じなら書かない。後から読み直せないので、読み直しでも消さない
 
 ### statusline-record
 
@@ -335,7 +336,7 @@ JSON で書き、`--config` で場所を渡す。渡さなければ `$XDG_CONFIG
 | `orca.command` | `"orca"` | 実行する `orca` のパス |
 | `orca.completedStatuses` | `["completed"]` | 完了とみなすワークスペースの状態 |
 
-ログの読み方や数え方に関わる項目（`pricing.fetch`・`dataDir`・`initiatives`・`web`・`github`・`orca` 以外のすべて。`pricing.enabled` も含む）を変えると、次の実行で全部のログを読み直す。そのとき警告を 1 行出す。読み直しでは `events/` と `daily/` と `limits/` の Codex の行を作り直すが、`outcomes/` と `limits/` の Claude Code の行は消さず、成果だけがある日の日ごとのデータも作り直す。Orca の過去の状態は後から読めないからである。`github.enabled` か `orca.enabled` を変えると、成果のある日の日ごとのデータを全部作り直し、`outcomes` の欄を今有効な収集元だけにする。`github.repos` か `github.excludeRepos` を変えると、すでに書いた PR は今の設定で数え直し、次の検索は 1 回目と同じ日から始める。
+ログの読み方や数え方に関わる項目（`pricing.fetch`・`dataDir`・`initiatives`・`web`・`github`・`orca` 以外のすべて。`pricing.enabled` も含む）を変えると、次の実行で全部のログを読み直す。そのとき警告を 1 行出す。読み直しでは `events/` と `daily/` と `limits/codex/` を作り直すが、`outcomes/` と `limits/claude-code/` は消さず、成果だけがある日の日ごとのデータも作り直す。Orca の過去の状態は後から読めないからである。`github.enabled` か `orca.enabled` を変えると、成果のある日の日ごとのデータを全部作り直し、`outcomes` の欄を今有効な収集元だけにする。`github.repos` か `github.excludeRepos` を変えると、すでに書いた PR は今の設定で数え直し、次の検索は 1 回目と同じ日から始める。
 
 ## 終了コード
 

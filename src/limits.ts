@@ -1,5 +1,5 @@
-import { appendFileSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { appendFileSync, mkdirSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { dirname, join } from "node:path";
 import type { SessionSource } from "./events.ts";
 
 /**
@@ -18,7 +18,7 @@ export interface LimitWindows {
   sevenDay: LimitWindow | null;
 }
 
-/** One reading of the limits. A line of `limits/YYYY-MM-DD.jsonl`. */
+/** One reading of the limits. A line of `limits/<source>/YYYY-MM-DD.jsonl`. */
 export interface LimitSample extends LimitWindows {
   id: string;
   /** ISO 8601 in UTC: when the agent reported it. */
@@ -74,8 +74,18 @@ function limitWindow(used: unknown, resetsAt: unknown): LimitWindow | null {
   return { usedPercent: Math.min(100, Math.max(0, used)), resetsAt: at.toISOString() };
 }
 
-export function limitsFile(dataDir: string, utcDate: string): string {
-  return join(dataDir, "limits", `${utcDate}.jsonl`);
+const SOURCES: SessionSource[] = ["claude-code", "codex"];
+
+/**
+ * Each source has its own directory, so that reading Codex's logs again can remove its readings without
+ * touching a file the status line may be appending Claude Code's readings to at the same moment.
+ */
+function limitsDir(dataDir: string, source: SessionSource): string {
+  return join(dataDir, "limits", source);
+}
+
+export function limitsFile(dataDir: string, source: SessionSource, utcDate: string): string {
+  return join(limitsDir(dataDir, source), `${utcDate}.jsonl`);
 }
 
 /**
@@ -83,62 +93,57 @@ export function limitsFile(dataDir: string, utcDate: string): string {
  * written again, so reading the same log twice adds nothing.
  */
 export function appendLimitSamples(dataDir: string, samples: LimitSample[]): void {
-  const byDay = new Map<string, LimitSample[]>();
+  const byFile = new Map<string, LimitSample[]>();
   for (const s of samples) {
-    const day = s.ts.slice(0, 10);
-    byDay.set(day, [...(byDay.get(day) ?? []), s]);
+    const file = limitsFile(dataDir, s.source, s.ts.slice(0, 10));
+    byFile.set(file, [...(byFile.get(file) ?? []), s]);
   }
-  for (const [day, list] of byDay) {
-    const file = limitsFile(dataDir, day);
+  for (const [file, list] of byFile) {
     const ids = new Set(readSamples(file).map((s) => s.id));
     const lines = list.filter((s) => !ids.has(s.id) && ids.add(s.id)).map((s) => JSON.stringify(s));
     if (lines.length === 0) continue;
-    mkdirSync(join(dataDir, "limits"), { recursive: true });
+    mkdirSync(dirname(file), { recursive: true });
     appendFileSync(file, `${lines.join("\n")}\n`);
   }
 }
 
 /**
- * Append a Claude Code reading, unless it says the same as the last Claude Code reading of its day.
- * The status line is redrawn many times a minute, and the limits change far less often.
+ * Append a Claude Code reading, unless it says the same as the last Claude Code reading, on whatever day
+ * that was. The status line is redrawn many times a minute, and the limits change far less often.
  */
 export function recordClaudeCodeLimits(dataDir: string, windows: LimitWindows, now: Date): boolean {
   const ts = now.toISOString();
-  const file = limitsFile(dataDir, ts.slice(0, 10));
-  const last = readSamples(file)
-    .filter((s) => s.source === "claude-code")
+  const today = ts.slice(0, 10);
+  const lastFile = limitFileNames(dataDir, "claude-code")
+    .filter((name) => name.slice(0, 10) <= today)
     .at(-1);
+  const last =
+    lastFile === undefined ? undefined : readSamples(join(limitsDir(dataDir, "claude-code"), lastFile)).at(-1);
   if (last && sameWindows(last, windows)) return false;
   const sample: LimitSample = { id: `claude-code:limits:${ts}`, ts, source: "claude-code", ...windows };
-  mkdirSync(join(dataDir, "limits"), { recursive: true });
-  appendFileSync(file, `${JSON.stringify(sample)}\n`);
+  mkdirSync(limitsDir(dataDir, "claude-code"), { recursive: true });
+  appendFileSync(limitsFile(dataDir, "claude-code", today), `${JSON.stringify(sample)}\n`);
   return true;
 }
 
-/** Remove the readings of one source, to write them again from its logs. Readings of other sources stay. */
+/** Remove the readings of one source, to write them again from its logs. Other sources' directories stay as they are. */
 export function dropLimitSamples(dataDir: string, source: SessionSource): void {
-  for (const name of limitFileNames(dataDir)) {
-    const file = join(dataDir, "limits", name);
-    const raw = readFileSync(file, "utf8");
-    const kept = raw.split("\n").filter((l) => l !== "" && parseSample(l)?.source !== source);
-    if (kept.length === raw.split("\n").filter((l) => l !== "").length) continue;
-    const tmp = `${file}.tmp-${process.pid}`;
-    writeFileSync(tmp, kept.length === 0 ? "" : `${kept.join("\n")}\n`);
-    renameSync(tmp, file);
-  }
+  rmSync(limitsDir(dataDir, source), { recursive: true, force: true });
 }
 
 /** Readings from the UTC day `from` on (all when null), oldest first. Lines that cannot be read are skipped. */
 export function readLimitSamples(dataDir: string, from: string | null): LimitSample[] {
-  return limitFileNames(dataDir)
-    .filter((name) => from === null || name.slice(0, 10) >= from)
-    .flatMap((name) => readSamples(join(dataDir, "limits", name)))
-    .sort((a, b) => a.ts.localeCompare(b.ts));
+  return SOURCES.flatMap((source) =>
+    limitFileNames(dataDir, source)
+      .filter((name) => from === null || name.slice(0, 10) >= from)
+      .flatMap((name) => readSamples(join(limitsDir(dataDir, source), name)))
+      .filter((s) => s.source === source),
+  ).sort((a, b) => a.ts.localeCompare(b.ts));
 }
 
-function limitFileNames(dataDir: string): string[] {
+function limitFileNames(dataDir: string, source: SessionSource): string[] {
   try {
-    return readdirSync(join(dataDir, "limits"))
+    return readdirSync(limitsDir(dataDir, source))
       .filter((n) => /^\d{4}-\d{2}-\d{2}\.jsonl$/.test(n))
       .sort();
   } catch (err) {

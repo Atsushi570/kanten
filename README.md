@@ -67,7 +67,7 @@ Claude Code はセッションのログに使用率を残さない。statusLine 
 }
 ```
 
-`--` の後ろには、今使っている statusLine のコマンドを書く。kanten は同じ入力をそのコマンドに渡し、その出力をそのまま返すので、表示は変わらない。statusLine を使っていなければ、`--` から後ろを書かない。そのときは何も表示しない。使用率は Pro・Max などのプランで、セッションの最初の応答のあとから入る。記録の形は [docs/data.md](docs/data.md#プランの利用上限の使用率limitsyyyy-mm-ddjsonl) にある。
+`--` の後ろには、今使っている statusLine のコマンドを書く。kanten は同じ入力をそのコマンドに渡し、その出力をそのまま返すので、表示は変わらない。statusLine を使っていなければ、`--` から後ろを書かない。そのときは何も表示しない。使用率は Pro・Max などのプランで、セッションの最初の応答のあとから入る。記録の形は [docs/data.md](docs/data.md#プランの利用上限の使用率limits収集元yyyy-mm-ddjsonl) にある。
 
 ![作り物のデータで表示したプランの利用状況](docs/screenshots/plan.png)
 

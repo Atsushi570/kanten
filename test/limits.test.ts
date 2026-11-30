@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import { DAILY_SCHEMA_VERSION, type Daily, type Metrics } from "../src/aggregate/daily.ts";
 import { collect } from "../src/collect.ts";
 import { parseConfig } from "../src/config.ts";
-import { type LimitSample, readLimitSamples } from "../src/limits.ts";
+import { type LimitSample, limitsFile, readLimitSamples, recordClaudeCodeLimits } from "../src/limits.ts";
 import { buildModel, type DailyFile, previousMonthSpan } from "../src/web/model.ts";
 import { renderPage } from "../src/web/page.ts";
 
@@ -99,7 +99,7 @@ test("Codex's usage limits are kept with their reset times, once per change", as
     ],
   );
   // The working directory is not kept with them.
-  const raw = readFileSync(join(config.dataDir, "limits", "2026-11-13.jsonl"), "utf8");
+  const raw = readFileSync(join(config.dataDir, "limits", "codex", "2026-11-13.jsonl"), "utf8");
   assert.doesNotMatch(raw, /alpha/);
 
   // The readings are not events: the day still has one session and one response.
@@ -117,8 +117,12 @@ test("Codex's usage limits are kept with their reset times, once per change", as
     fiveHour: { usedPercent: 5, resetsAt: "2026-11-13T19:00:00.000Z" },
     sevenDay: null,
   };
-  writeFileSync(join(config.dataDir, "limits", "2026-11-13.jsonl"), `${raw}${JSON.stringify(claude)}\n`);
+  const claudeFile = limitsFile(config.dataDir, "claude-code", "2026-11-13");
+  mkdirSync(dirname(claudeFile), { recursive: true });
+  writeFileSync(claudeFile, `${JSON.stringify(claude)}\n`);
   await collect(config, { rebuild: true });
+  // Claude Code's file is not rewritten, so a reading appended meanwhile cannot be lost.
+  assert.equal(readFileSync(claudeFile, "utf8"), `${JSON.stringify(claude)}\n`);
   assert.deepEqual(
     readLimitSamples(config.dataDir, null).map((s) => s.id),
     [claude.id, "codex:thread-l:limits:2026-11-13T16:00:05.000Z", "codex:thread-l:limits:2026-11-13T16:00:09.000Z"],
@@ -178,8 +182,10 @@ test("statusline-record keeps only the usage limits and returns what the earlier
       sevenDay: { usedPercent: 41, resetsAt: "2026-12-03T09:00:00.000Z" },
     },
   );
-  const files = readdirSync(join(dataDir, "limits"));
-  const raw = files.map((f) => readFileSync(join(dataDir, "limits", f), "utf8")).join("");
+  const dir = join(dataDir, "limits", "claude-code");
+  const raw = readdirSync(dir)
+    .map((f) => readFileSync(join(dir, f), "utf8"))
+    .join("");
   assert.doesNotMatch(raw, /demo|alpha|made-up|transcript|Made Up/);
 
   // The same limits again are not written again; the command's exit code comes back as it is.
@@ -192,6 +198,22 @@ test("statusline-record keeps only the usage limits and returns what the earlier
   changed.rate_limits.five_hour.used_percentage = 24;
   statusline(config, changed);
   assert.equal(readLimitSamples(dataDir, null).length, 2);
+});
+
+test("the same Claude Code limits are not written again on the next UTC day", () => {
+  const dataDir = join(mkdtempSync(join(tmpdir(), "kanten-limits-")), "data");
+  const windows = {
+    fiveHour: { usedPercent: 20, resetsAt: "2026-12-01T02:00:00.000Z" },
+    sevenDay: { usedPercent: 40, resetsAt: "2026-12-03T09:00:00.000Z" },
+  };
+  assert.equal(recordClaudeCodeLimits(dataDir, windows, new Date("2026-11-30T23:59:00Z")), true);
+  assert.equal(recordClaudeCodeLimits(dataDir, windows, new Date("2026-12-01T00:01:00Z")), false);
+  const changed = { ...windows, fiveHour: { ...windows.fiveHour, usedPercent: 21 } };
+  assert.equal(recordClaudeCodeLimits(dataDir, changed, new Date("2026-12-01T00:02:00Z")), true);
+  assert.deepEqual(
+    readLimitSamples(dataDir, null).map((s) => s.ts),
+    ["2026-11-30T23:59:00.000Z", "2026-12-01T00:02:00.000Z"],
+  );
 });
 
 test("statusline-record never blanks the status line: no limits, no command, a broken config", () => {

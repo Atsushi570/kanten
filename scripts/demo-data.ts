@@ -185,7 +185,7 @@ function writeLimits(source: SessionSource, firstReset: number, perHour: { week:
   let fiveReset = 0;
   let week = 0;
   let five = 0;
-  mkdirSync(join(dir, "limits"), { recursive: true });
+  mkdirSync(join(dir, "limits", source), { recursive: true });
   for (let t = Date.parse(`${start}T00:00:00Z`); t <= until; t += 20 * 60_000) {
     while (t >= weekReset) {
       weekReset += WINDOW_MS.sevenDay;
@@ -206,7 +206,7 @@ function writeLimits(source: SessionSource, firstReset: number, perHour: { week:
       fiveHour: { usedPercent: Math.round(five), resetsAt: new Date(fiveReset).toISOString() },
       sevenDay: { usedPercent: Math.round(week), resetsAt: new Date(weekReset).toISOString() },
     };
-    appendFileSync(limitsFile(dir, ts.slice(0, 10)), `${JSON.stringify(sample)}\n`);
+    appendFileSync(limitsFile(dir, source, ts.slice(0, 10)), `${JSON.stringify(sample)}\n`);
   }
 }
 if (!values["no-limits"]) {
