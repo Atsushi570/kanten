@@ -45,6 +45,76 @@ pnpm kanten serve
 
 設定は `~/.config/kanten/config.json` に書く。項目は [docs/data.md](docs/data.md#設定ファイル)、例は [config.example.json](config.example.json) にある。
 
+## 常駐させる
+
+Linux では、毎日の集計を systemd の user timer で動かし、画面を user service で常駐させられる。どちらもログインしているユーザーの権限で動くので、root は要らない。実行時に読む npm のパッケージは無いので、`pnpm install` をしなくても Node だけで動く。
+
+次の 3 つのファイルを `~/.config/systemd/user/` に置く。`/path/to/node` は `command -v node` で出る Node 24 以上の実行ファイルに、`/path/to/kanten` は clone した場所に置き換える。systemd はログインシェルの `PATH` を読まないので、mise や nvm で入れた Node も絶対パスで書く。
+
+`kanten-collect.service`：
+
+```ini
+[Unit]
+Description=kanten: read new agent logs and write the daily data
+
+[Service]
+Type=oneshot
+WorkingDirectory=/path/to/kanten
+ExecStart=/path/to/node src/cli.ts collect
+```
+
+`kanten-collect.timer`：
+
+```ini
+[Unit]
+Description=kanten: collect every day
+
+[Timer]
+OnCalendar=*-*-* 05:00
+# 止まっていた間の分は、起動したときに取り返す
+Persistent=true
+RandomizedDelaySec=5min
+
+[Install]
+WantedBy=timers.target
+```
+
+`kanten-serve.service`：
+
+```ini
+[Unit]
+Description=kanten: serve the screen
+
+[Service]
+WorkingDirectory=/path/to/kanten
+ExecStart=/path/to/node src/cli.ts serve
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
+```
+
+置いたら、読み込んで有効にする。
+
+```sh
+systemctl --user daemon-reload
+systemctl --user enable --now kanten-collect.timer kanten-serve.service
+systemctl --user start kanten-collect.service   # 最初の 1 回をすぐに流す
+```
+
+ログアウトしている間も動かすには、`loginctl enable-linger` を 1 回実行しておく。
+
+`collect` は、収集元が 1 つでも失敗すると終了コード 1 で、設定が読めないと 2 で終わる。そのため、失敗した日は unit が failed になり、`systemctl --user list-units --failed` に出る。理由は `journalctl --user -u kanten-collect.service -o cat` で読める。次の日に成功すれば、failed の表示は消える。
+
+画面は既定で `127.0.0.1:8787` だけで待ち受ける。ほかの端末から開くときは、前にリバースプロキシを置く。Caddy なら次の 1 つのサイト設定で足りる（`8788` は外に開くポートの例）。画面には認証が無いので、信頼できるネットワークにだけ開く。
+
+```caddyfile
+:8788 {
+	reverse_proxy 127.0.0.1:8787
+}
+```
+
 ## 開発
 
 ```sh
