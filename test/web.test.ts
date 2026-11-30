@@ -8,8 +8,16 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { DAILY_SCHEMA_VERSION, type Metrics } from "../src/aggregate/daily.ts";
 import { parseConfig } from "../src/config.ts";
-import { buildModel, type DailyFile, type LoadResult, loadDaily, parseRange } from "../src/web/model.ts";
-import { esc, fmtDuration, niceScale, renderPage, shortPath } from "../src/web/page.ts";
+import {
+  buildModel,
+  type DailyFile,
+  firstDateNeeded,
+  type LoadResult,
+  loadDaily,
+  parseRange,
+  parseView,
+} from "../src/web/model.ts";
+import { esc, fmtDuration, hoursLabel, niceScale, renderPage, shortPath } from "../src/web/page.ts";
 import { createWebServer } from "../src/web/server.ts";
 
 function metrics(over: Partial<Metrics> = {}): Metrics {
@@ -60,13 +68,20 @@ function day(date: string, n: number, req: number, waitMs: number | null, extra:
   };
 }
 
+const KPI = { lateNightHours: { from: 22, to: 3 }, lowDayInterventions: 5 };
+
 function loaded(...days: DailyFile[]): LoadResult {
   return { days: new Map(days.map((d) => [d.date, d])), problems: [] };
 }
 
 test("the web settings default to loopback and initiatives are checked", () => {
   const c = parseConfig({}, {});
-  assert.deepEqual(c.web, { host: "127.0.0.1", port: 8787 });
+  assert.deepEqual(c.web, {
+    host: "127.0.0.1",
+    port: 8787,
+    lateNightHours: { from: 22, to: 3 },
+    lowDayInterventions: 5,
+  });
   assert.deepEqual(c.initiatives, []);
   const d = parseConfig(
     {
@@ -78,12 +93,22 @@ test("the web settings default to loopback and initiatives are checked", () => {
     },
     {},
   );
-  assert.deepEqual(d.web, { host: "0.0.0.0", port: 9000 });
+  assert.deepEqual(d.web, { ...c.web, host: "0.0.0.0", port: 9000 });
   assert.deepEqual(
     d.initiatives.map((i) => i.name),
     ["earlier", "later"],
   );
   assert.throws(() => parseConfig({ web: { port: 70000 } }, {}), /web.port/);
+  assert.deepEqual(parseConfig({ web: { lateNightHours: { from: 0, to: 5 }, lowDayInterventions: 0 } }, {}).web, {
+    host: "127.0.0.1",
+    port: 8787,
+    lateNightHours: { from: 0, to: 5 },
+    lowDayInterventions: 0,
+  });
+  assert.throws(() => parseConfig({ web: { lateNightHours: { from: 22, to: 24 } } }, {}), /lateNightHours.to/);
+  assert.throws(() => parseConfig({ web: { lateNightHours: { from: 3, to: 3 } } }, {}), /must differ/);
+  assert.throws(() => parseConfig({ web: { lateNightHours: { from: 22 } } }, {}), /lateNightHours.to/);
+  assert.throws(() => parseConfig({ web: { lowDayInterventions: 2.5 } }, {}), /lowDayInterventions/);
   assert.throws(() => parseConfig({ web: { bind: "x" } }, {}), /unknown key/);
   assert.throws(() => parseConfig({ initiatives: [{ date: "2026-13-01", name: "x" }] }, {}), /YYYY-MM-DD/);
   assert.throws(() => parseConfig({ initiatives: [{ date: "2026-11-01", name: "" }] }, {}), /name/);
@@ -99,6 +124,7 @@ test("the headline compares the last 7 days with the 7 days before", () => {
     ),
     today: "2026-11-30",
     range: 28,
+    kpi: KPI,
     initiatives: [],
   });
   const h = model.headline;
@@ -106,9 +132,188 @@ test("the headline compares the last 7 days with the 7 days before", () => {
   assert.deepEqual(h.interventionsPerDay, { current: 2, previous: 4 });
   // Medians weighted by their counts: (7*30s + 7*90s) / 14 and (20*60s + 8*120s) / 28.
   assert.deepEqual(h.waitMedianMs, { current: 60_000, previous: Math.round((20 * 60_000 + 8 * 120_000) / 28) });
-  assert.deepEqual(h.requestShare, { current: 0.5, previous: 12 / 28 });
+  // The made-up days have requests and acks only; acks are extraneous.
+  assert.deepEqual(h.extraneousShare, { current: 0.5, previous: 16 / 28 });
   assert.equal(h.outcomesPerIntervention, null);
   assert.equal(model.outcomes, null);
+});
+
+/** A made-up day with every category, some agent turns and interventions at the given hours. */
+function kpiDay(
+  date: string,
+  byCategory: Record<string, number>,
+  turns: number,
+  hours: Record<number, number>,
+): DailyFile {
+  const d = day(date, 0, 0, null);
+  const n = Object.values(byCategory).reduce((a, b) => a + b, 0);
+  const byHour = Array.from({ length: 24 }, (_, h) => hours[h] ?? 0);
+  d.totals = metrics({ interventions: n, byCategory, byHour, agentTurns: { count: turns, durationMs: 0 } });
+  d.projects = { "/home/demo/work/alpha": d.totals };
+  return d;
+}
+
+test("the four numbers on top are pooled over each week and compared with the week before", () => {
+  const model = buildModel({
+    load: loaded(
+      // The week before: 2026-11-17 .. 2026-11-23.
+      kpiDay("2026-11-18", { request: 6, operation: 2, ack: 2 }, 30, { 10: 8, 23: 2 }),
+      kpiDay("2026-11-21", { request: 2, pushback: 1, status: 1 }, 4, { 1: 2, 14: 2 }),
+      // The last week: 2026-11-24 .. 2026-11-30.
+      kpiDay("2026-11-25", { request: 9, ack: 1, unclassified: 4 }, 70, { 9: 10, 22: 2, 3: 2 }),
+      kpiDay("2026-11-30", { request: 3, operation: 3 }, 6, { 2: 1, 21: 5 }),
+    ),
+    today: "2026-11-30",
+    range: 28,
+    initiatives: [],
+    kpi: KPI,
+  });
+  const h = model.headline;
+  // Extraneous: operation, ack, pushback and status. Unclassified ones are in the total only.
+  assert.deepEqual(h.extraneousShare, { current: 4 / 20, previous: 6 / 14 });
+  // Agent turns over interventions, summed over the week.
+  assert.deepEqual(h.autonomy, { current: 76 / 20, previous: 34 / 14 });
+  // Interventions of the week over 7, also counting the days without a file.
+  assert.deepEqual(h.interventionsPerDay, { current: 20 / 7, previous: 14 / 7 });
+  // 22, 23, 0, 1 and 2 o'clock are late night; 3 o'clock is not.
+  assert.deepEqual(h.lateNightShare, { current: 3 / 20, previous: 4 / 14 });
+
+  const html = renderPage(model);
+  assert.match(html, /余計な介入の割合<\/div><div class="tile-value">20%/);
+  assert.match(html, /自走度（介入 1 回あたりのターン）<\/div><div class="tile-value">3\.8/);
+  assert.match(html, /深夜（22 時〜翌 3 時）の介入の割合<\/div><div class="tile-value">15%/);
+  // Less extraneous is better, so a fall is shown as good.
+  assert.match(html, /余計な介入の割合.*?class="delta good"><span aria-hidden="true">↓<\/span> −23 pt/);
+
+  const early = buildModel({
+    load: loaded(kpiDay("2026-11-30", { request: 2 }, 0, { 4: 1, 5: 1 })),
+    today: "2026-11-30",
+    range: 14,
+    initiatives: [],
+    kpi: { lateNightHours: { from: 0, to: 5 }, lowDayInterventions: 5 },
+  });
+  // A window that does not wrap: 0 to 5 o'clock takes 4 o'clock but not 5.
+  assert.equal(early.headline.lateNightShare.current, 0.5);
+
+  // The same share in both weeks is no change, not a fall of "−0 pt".
+  const same = renderPage(
+    buildModel({
+      load: loaded(
+        kpiDay("2026-11-20", { request: 1, ack: 1 }, 2, {}),
+        kpiDay("2026-11-30", { request: 2, ack: 2 }, 4, {}),
+      ),
+      today: "2026-11-30",
+      range: 14,
+      initiatives: [],
+      kpi: KPI,
+    }),
+  );
+  assert.match(same, /余計な介入の割合.*?class="delta flat"><span aria-hidden="true">→<\/span> ±0 pt/);
+});
+
+test("the trend has each day's values and the 7-day moving average, and marks days with few interventions", () => {
+  const model = buildModel({
+    load: loaded(
+      // Before the range: still part of the first moving averages.
+      kpiDay("2026-11-16", { request: 2, ack: 8 }, 10, { 23: 10 }),
+      kpiDay("2026-11-17", { request: 8, ack: 2 }, 40, { 10: 10 }),
+      kpiDay("2026-11-20", { request: 1, operation: 1 }, 2, { 0: 2 }),
+      kpiDay("2026-11-23", { request: 4, status: 6 }, 0, { 11: 10 }),
+    ),
+    today: "2026-11-30",
+    range: 14,
+    initiatives: [],
+    kpi: KPI,
+  });
+  const at = (date: string) => model.trend.find((p) => p.date === date);
+  assert.equal(model.trend.length, 14);
+  assert.equal(model.trend[0]?.date, "2026-11-17");
+
+  // 2026-11-17: the window 11-11 .. 11-17 holds 11-16 and 11-17.
+  assert.deepEqual(at("2026-11-17")?.day, {
+    interventionsPerDay: 10,
+    extraneousShare: 0.2,
+    autonomy: 4,
+    lateNightShare: 0,
+  });
+  assert.deepEqual(at("2026-11-17")?.avg, {
+    interventionsPerDay: 20 / 7,
+    extraneousShare: 10 / 20,
+    autonomy: 50 / 20,
+    lateNightShare: 10 / 20,
+  });
+  assert.equal(at("2026-11-17")?.low, false);
+
+  // 2026-11-20 has 2 interventions, under the threshold of 5.
+  assert.equal(at("2026-11-20")?.low, true);
+  assert.deepEqual(at("2026-11-20")?.avg, {
+    interventionsPerDay: 22 / 7,
+    extraneousShare: 11 / 22,
+    autonomy: 52 / 22,
+    lateNightShare: 12 / 22,
+  });
+
+  // A day without a file has no value of its own, and is low.
+  assert.deepEqual(at("2026-11-21")?.day, {
+    interventionsPerDay: null,
+    extraneousShare: null,
+    autonomy: null,
+    lateNightShare: null,
+  });
+  assert.equal(at("2026-11-21")?.low, true);
+
+  // 2026-11-23: the window 11-17 .. 11-23; 11-16 has dropped out.
+  assert.deepEqual(at("2026-11-23")?.avg, {
+    interventionsPerDay: 22 / 7,
+    extraneousShare: 9 / 22,
+    autonomy: 42 / 22,
+    lateNightShare: 2 / 22,
+  });
+  // 2026-11-30: the window 11-24 .. 11-30 has no file at all.
+  assert.deepEqual(at("2026-11-30")?.avg, {
+    interventionsPerDay: null,
+    extraneousShare: null,
+    autonomy: null,
+    lateNightShare: null,
+  });
+
+  const html = renderPage(model);
+  // One point per series on each day with interventions; the low day's points are faded.
+  assert.equal((html.match(/class="pt"/g) ?? []).length, 2 * 3);
+  assert.equal((html.match(/class="pt low"/g) ?? []).length, 3);
+  assert.match(html, /<path d="M0\.5 /);
+});
+
+test("the chart of categories shows shares by default and counts with ?view=count", () => {
+  const model = buildModel({
+    load: loaded(kpiDay("2026-11-30", { request: 6, ack: 2 }, 0, {}), kpiDay("2026-11-29", { request: 1 }, 0, {})),
+    today: "2026-11-30",
+    range: 14,
+    initiatives: [],
+    kpi: KPI,
+  });
+  const share = renderPage(model);
+  assert.match(share, /介入の内訳（日ごと、区分ごとの割合）/);
+  assert.match(share, /class="seg" style="height:75%;background:var\(--s1\)"/);
+  assert.match(share, /class="seg" style="height:25%;background:var\(--s3\)"/);
+  // The day with 1 intervention is faded.
+  assert.match(share, /<div class="col low" title="2026-11-29/);
+  assert.match(
+    share,
+    /<th scope="row">2026-11-30<\/th><td class="n">75%<\/td><td class="n">25%<\/td><td class="n">8<\/td>/,
+  );
+  assert.match(share, /<a aria-current="page" href="\?days=14">割合<\/a><a href="\?days=14&amp;view=count">件数<\/a>/);
+
+  const count = renderPage(model, { view: "count" });
+  assert.match(count, /介入の内訳（日ごと、件数）/);
+  assert.doesNotMatch(count, /class="col low"/);
+  assert.match(
+    count,
+    /<th scope="row">2026-11-30<\/th><td class="n">6<\/td><td class="n">2<\/td><td class="n">8<\/td>/,
+  );
+  // The range links keep the view, and the view links keep the range.
+  assert.match(count, /<a href="\?days=28&amp;view=count">28 日<\/a>/);
+  assert.match(count, /<a href="\?days=14">割合<\/a><a aria-current="page" href="\?days=14&amp;view=count">件数<\/a>/);
 });
 
 test("a week without any daily file has no value rather than zero", () => {
@@ -116,6 +321,7 @@ test("a week without any daily file has no value rather than zero", () => {
     load: loaded(day("2026-11-30", 7, 7, null)),
     today: "2026-11-30",
     range: 14,
+    kpi: KPI,
     initiatives: [],
   });
   assert.equal(model.headline.interventionsPerDay.current, 1);
@@ -128,6 +334,7 @@ test("charts, heatmap, work types and projects are built from the days in range"
     load: loaded(day("2026-11-01", 99, 99, 1), day("2026-11-23", 4, 1, 60_000), day("2026-11-30", 6, 3, 180_000)),
     today: "2026-11-30",
     range: 14,
+    kpi: KPI,
     initiatives: [
       { date: "2026-11-02", name: "out of range" },
       { date: "2026-11-25", name: "in range" },
@@ -157,6 +364,7 @@ test("outcomes appear only when the daily data has them", () => {
     ),
     today: "2026-11-30",
     range: 14,
+    kpi: KPI,
     initiatives: [],
   });
   assert.equal(withGithub.outcomes?.unit, "mergedPrs");
@@ -172,13 +380,20 @@ test("outcomes appear only when the daily data has them", () => {
     load: loaded(day("2026-11-30", 4, 4, 1000, { outcomes: { orca: { itemsCompleted: 3 } } })),
     today: "2026-11-30",
     range: 14,
+    kpi: KPI,
     initiatives: [],
   });
   assert.equal(orcaOnly.outcomes?.unit, "itemsCompleted");
   assert.equal(orcaOnly.totals.outcomes, 3);
 
   const none = renderPage(
-    buildModel({ load: loaded(day("2026-11-30", 4, 4, 1000)), today: "2026-11-30", range: 14, initiatives: [] }),
+    buildModel({
+      load: loaded(day("2026-11-30", 4, 4, 1000)),
+      today: "2026-11-30",
+      range: 14,
+      kpi: KPI,
+      initiatives: [],
+    }),
   );
   assert.doesNotMatch(none, /成果/);
   assert.doesNotMatch(none, /マージされた PR/);
@@ -188,7 +403,7 @@ test("the cost says when some responses had no price", () => {
   const d = day("2026-11-30", 2, 2, 1000);
   d.totals.unpricedResponses = 3;
   d.projects = { "/home/demo/work/alpha": { ...d.totals, unpricedResponses: 3 } };
-  const model = buildModel({ load: loaded(d), today: "2026-11-30", range: 14, initiatives: [] });
+  const model = buildModel({ load: loaded(d), today: "2026-11-30", range: 14, kpi: KPI, initiatives: [] });
   assert.equal(model.totals.unpricedResponses, 3);
   const html = renderPage(model);
   assert.match(html, /\$0\.02 以上/);
@@ -196,7 +411,13 @@ test("the cost says when some responses had no price", () => {
   assert.match(html, /価格表に無いモデルの応答 3 件を含まない">\$0\.02 以上/);
   assert.doesNotMatch(
     renderPage(
-      buildModel({ load: loaded(day("2026-11-30", 2, 2, 1000)), today: "2026-11-30", range: 14, initiatives: [] }),
+      buildModel({
+        load: loaded(day("2026-11-30", 2, 2, 1000)),
+        today: "2026-11-30",
+        range: 14,
+        kpi: KPI,
+        initiatives: [],
+      }),
     ),
     /以上|価格表に無い/,
   );
@@ -210,6 +431,7 @@ test("days after today are ignored, also when deciding what an outcome is", () =
     ),
     today: "2026-11-30",
     range: "all",
+    kpi: KPI,
     initiatives: [],
   });
   assert.equal(model.lastDataDate, "2026-11-30");
@@ -230,15 +452,19 @@ test("the page shows every chart and table, escapes names and loads nothing from
       load: loaded(d),
       today: "2026-11-30",
       range: 28,
+      kpi: KPI,
       initiatives: [{ date: "2026-11-30", name: "Allow <b>bold</b> ops" }],
     }),
     { home: "/home/demo" },
   );
   for (const title of [
-    "1 日の介入数",
+    "余計な介入の割合",
+    "自走度（介入 1 回あたりのターン）",
+    "1 日の介入数（7 日の移動平均）",
+    "深夜（22 時〜翌 3 時）の介入の割合",
     "待ち時間（中央値）",
-    "新規依頼・判断の割合",
-    "介入の内訳（日ごと）",
+    "介入の内訳（日ごと、区分ごとの割合）",
+    "比率と自走度の推移",
     "仕事の種類ごとの介入と差し戻し",
     "曜日 × 時刻の介入",
     "待ち時間の長いプロジェクト・ワークスペース",
@@ -256,7 +482,7 @@ test("the page shows every chart and table, escapes names and loads nothing from
 });
 
 test("with no data the page says how to make it", () => {
-  const html = renderPage(buildModel({ load: loaded(), today: "2026-11-30", range: 28, initiatives: [] }));
+  const html = renderPage(buildModel({ load: loaded(), today: "2026-11-30", range: 28, kpi: KPI, initiatives: [] }));
   assert.match(html, /データがありません/);
   assert.match(html, /kanten collect/);
 });
@@ -293,6 +519,14 @@ test("small helpers", () => {
   assert.equal(parseRange("all"), "all");
   assert.equal(parseRange("7"), 28);
   assert.equal(parseRange(null), 28);
+  // The range, the 6 days before it for the moving averages, and at least the two weeks of the headline.
+  assert.equal(firstDateNeeded("2026-11-30", 14), "2026-11-11");
+  assert.equal(firstDateNeeded("2026-11-30", 28), "2026-10-28");
+  assert.equal(firstDateNeeded("2026-11-30", "all"), null);
+  assert.equal(parseView("count"), "count");
+  assert.equal(parseView(null), "share");
+  assert.equal(hoursLabel({ from: 22, to: 3 }), "22 時〜翌 3 時");
+  assert.equal(hoursLabel({ from: 0, to: 5 }), "0 時〜5 時");
   assert.deepEqual(niceScale(42), { max: 60, ticks: [0, 20, 40, 60] });
   assert.deepEqual(niceScale(50), { max: 60, ticks: [0, 20, 40, 60] });
   assert.deepEqual(niceScale(0), { max: 1, ticks: [0, 1] });
@@ -311,6 +545,7 @@ test("the server answers the page, a health check, and nothing else", async () =
   const server = createWebServer({
     dataDir: dir,
     timezone: "UTC",
+    kpi: KPI,
     initiatives: [],
     now: () => Date.parse("2026-11-30T12:00:00Z"),
     home: "/home/demo",
@@ -325,6 +560,8 @@ test("the server answers the page, a health check, and nothing else", async () =
     const html = await page.text();
     assert.match(html, /期間 2026-11-17 〜 2026-11-30/);
     assert.match(html, /aria-current="page" href="\?days=14"/);
+    assert.match(await (await fetch(`${base}/?days=14&view=count`)).text(), /介入の内訳（日ごと、件数）/);
+    assert.match(await (await fetch(`${base}/?view=bogus`)).text(), /介入の内訳（日ごと、区分ごとの割合）/);
     assert.equal((await fetch(`${base}/healthz`)).status, 200);
     assert.equal((await fetch(`${base}/daily/2026-11-30.json`)).status, 404);
     assert.equal((await fetch(`${base}/`, { method: "POST" })).status, 405);

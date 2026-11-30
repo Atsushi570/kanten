@@ -1,5 +1,14 @@
 import type { Initiative } from "../config.ts";
-import { type DayBar, type Delta, type Model, RANGE_CHOICES, type RangeChoice } from "./model.ts";
+import {
+  type Delta,
+  type Model,
+  RANGE_CHOICES,
+  type RangeChoice,
+  type TrendPoint,
+  type ViewChoice,
+  WINDOW_DAYS,
+  type WindowStats,
+} from "./model.ts";
 
 /** Japanese names of the categories and work types the bundled classifier returns. Others show as they are. */
 const CATEGORY_LABEL: Record<string, string> = {
@@ -27,16 +36,21 @@ const PROJECT_ROWS = 25;
 export interface PageOptions {
   /** Shown as `~` in project paths. */
   home?: string;
+  /** How the chart of interventions by category shows a day. Shares by default. */
+  view?: ViewChoice;
 }
 
 export function renderPage(model: Model, opts: PageOptions = {}): string {
+  const view = opts.view ?? "share";
   const body =
     model.lastDataDate === null && model.problems.length === 0
       ? emptyState()
       : [
           problems(model.problems),
           tiles(model),
-          categoryChart(model),
+          categoryChart(model, view),
+          trendChart(model),
+          secondaryTiles(model),
           workTypes(model),
           heatmap(model),
           projects(model, opts.home),
@@ -59,7 +73,7 @@ export function renderPage(model: Model, opts: PageOptions = {}): string {
     <h1>kanten</h1>
     <p class="sub">エージェントへの人の介入・待ち時間・トークン</p>
   </div>
-  ${rangeNav(model.range.days)}
+  ${rangeNav(model.range.days, view)}
 </header>
 <p class="meta">期間 ${esc(model.range.from)} 〜 ${esc(model.range.to)}${
     model.lastDataDate ? ` ・ 最終データ ${esc(model.lastDataDate)}` : ""
@@ -88,11 +102,26 @@ function problems(list: string[]): string {
     .join("")}</ul>${list.length > 10 ? `<p>ほか ${list.length - 10} 件</p>` : ""}</section>`;
 }
 
-function rangeNav(current: RangeChoice): string {
+/** The query of a page, with the defaults left out so that the plain URL stays the default page. */
+function href(days: RangeChoice, view: ViewChoice): string {
+  return `?days=${days}${view === "share" ? "" : `&amp;view=${view}`}`;
+}
+
+function rangeNav(current: RangeChoice, view: ViewChoice): string {
   const label = (r: RangeChoice) => (r === "all" ? "全期間" : `${r} 日`);
-  return `<nav class="range" aria-label="期間">${RANGE_CHOICES.map((r) =>
-    r === current ? `<a aria-current="page" href="?days=${r}">${label(r)}</a>` : `<a href="?days=${r}">${label(r)}</a>`,
+  return `<nav class="range" aria-label="期間">${RANGE_CHOICES.map(
+    (r) => `<a${r === current ? ` aria-current="page"` : ""} href="${href(r, view)}">${label(r)}</a>`,
   ).join("")}</nav>`;
+}
+
+function viewNav(days: RangeChoice, current: ViewChoice): string {
+  const choices: [ViewChoice, string][] = [
+    ["share", "割合"],
+    ["count", "件数"],
+  ];
+  return `<nav class="range" aria-label="表示">${choices
+    .map(([v, label]) => `<a${v === current ? ` aria-current="page"` : ""} href="${href(days, v)}">${label}</a>`)
+    .join("")}</nav>`;
 }
 
 // ---- headline ----
@@ -100,18 +129,44 @@ function rangeNav(current: RangeChoice): string {
 function tiles(model: Model): string {
   const h = model.headline;
   const items = [
+    tile("余計な介入の割合", h.extraneousShare, fmtPct, fmtPtDelta, "down"),
     tile(
-      "1 日の介入数",
+      "自走度（介入 1 回あたりのターン）",
+      h.autonomy,
+      (v) => fmtNum(v, 1),
+      (d) => signed(d, 1),
+      "up",
+    ),
+    tile(
+      `1 日の介入数（${WINDOW_DAYS} 日の移動平均）`,
       h.interventionsPerDay,
       (v) => fmtNum(v, 1),
       (d) => signed(d, 1),
       "down",
     ),
+    tile(`深夜（${hoursLabel(model.kpi.lateNightHours)}）の介入の割合`, h.lateNightShare, fmtPct, fmtPtDelta, "down"),
+  ];
+  return `<section aria-labelledby="h-week">
+<h2 id="h-week" class="section-title">${weekTitle(model)}</h2>
+<div class="tiles">${items.join("")}</div>
+<p class="note">余計な介入は、新規依頼・判断以外の区分（操作・OK だけの返事・差し戻し・状況確認）の介入である。</p>
+</section>`;
+}
+
+function weekTitle(model: Model): string {
+  const w = model.headline.week;
+  return `直近 ${WINDOW_DAYS} 日（${esc(w.from)} 〜 ${esc(w.to)}）と前の ${WINDOW_DAYS} 日`;
+}
+
+/** The numbers that were on top before the ratios: still compared week on week, lower on the page. */
+function secondaryTiles(model: Model): string {
+  const h = model.headline;
+  const items = [
     tile(
       "待ち時間（中央値）",
       h.waitMedianMs,
       fmtDuration,
-      (d) => `${d >= 0 ? "+" : "−"}${fmtDuration(Math.abs(d))}`,
+      (d) => signedWith(d, fmtDuration(Math.abs(d)), fmtDuration(0)),
       "down",
     ),
     h.outcomesPerIntervention
@@ -123,12 +178,20 @@ function tiles(model: Model): string {
           "up",
         )
       : "",
-    tile("新規依頼・判断の割合", h.requestShare, fmtPct, (d) => `${signed(d * 100, 0)} pt`, "up"),
   ];
-  return `<section aria-labelledby="h-week">
-<h2 id="h-week" class="section-title">直近 7 日（${esc(h.week.from)} 〜 ${esc(h.week.to)}）と前の 7 日</h2>
+  return `<section aria-labelledby="h-more">
+<h2 id="h-more" class="section-title">${h.outcomesPerIntervention ? "待ち時間と成果" : "待ち時間"}（${weekTitle(model)}）</h2>
 <div class="tiles">${items.join("")}</div>
 </section>`;
+}
+
+/** `22 時〜翌 3 時` for a window that wraps past midnight, `0 時〜6 時` for one that does not. */
+export function hoursLabel(w: { from: number; to: number }): string {
+  return `${w.from} 時〜${w.from > w.to ? "翌 " : ""}${w.to} 時`;
+}
+
+function fmtPtDelta(d: number): string {
+  return `${signed(d * 100, 0)} pt`;
 }
 
 function tile(
@@ -142,9 +205,12 @@ function tile(
   let delta = `<span class="delta">前の週のデータなし</span>`;
   if (d.current !== null && d.previous !== null) {
     const diff = d.current - d.previous;
-    const tone = diff === 0 ? "flat" : diff < 0 === (better === "down") ? "good" : "bad";
-    const arrow = diff === 0 ? "→" : diff > 0 ? "↑" : "↓";
-    delta = `<span class="delta ${tone}"><span aria-hidden="true">${arrow}</span> ${esc(fmtDelta(diff))}<span class="was">（前の週 ${esc(fmt(d.previous))}）</span></span>`;
+    // A change too small to show in the shown digits is no change.
+    const shown = fmtDelta(diff);
+    const flat = shown.startsWith("±");
+    const tone = flat ? "flat" : diff < 0 === (better === "down") ? "good" : "bad";
+    const arrow = flat ? "→" : diff > 0 ? "↑" : "↓";
+    delta = `<span class="delta ${tone}"><span aria-hidden="true">${arrow}</span> ${esc(shown)}<span class="was">（前の週 ${esc(fmt(d.previous))}）</span></span>`;
   } else if (d.previous !== null) {
     delta = `<span class="delta">前の週 ${esc(fmt(d.previous))}</span>`;
   }
@@ -153,67 +219,203 @@ function tile(
 
 // ---- interventions by category ----
 
-function categoryChart(model: Model): string {
+function categoryChart(model: Model, view: ViewChoice): string {
   const cats = model.categories;
-  const scale = niceScale(Math.max(0, ...model.bars.map((b) => b.interventions)));
+  const share = view === "share";
+  const scale = share
+    ? { max: 1, ticks: [0, 0.25, 0.5, 0.75, 1] }
+    : niceScale(Math.max(0, ...model.bars.map((b) => b.interventions)));
   const max = scale.max;
   const cols = model.bars
     .map((b) => {
+      const total = share ? b.interventions : max;
       const segs = cats
         .filter((c) => (b.byCategory[c] ?? 0) > 0)
         .map(
           (c) =>
-            `<span class="seg" style="height:${pct((b.byCategory[c] ?? 0) / max)};background:${colorOf(cats, c)}"></span>`,
+            `<span class="seg" style="height:${pct((b.byCategory[c] ?? 0) / total)};background:${colorOf(cats, c)}"></span>`,
         )
         .join("");
       const tip = [
         `${b.date}（${weekday(b.date)}） 介入 ${b.interventions}`,
-        ...cats.filter((c) => b.byCategory[c]).map((c) => `${catLabel(c)} ${b.byCategory[c]}`),
+        ...cats
+          .filter((c) => b.byCategory[c])
+          .map(
+            (c) =>
+              `${catLabel(c)} ${b.byCategory[c]}${share ? `（${fmtPct((b.byCategory[c] ?? 0) / b.interventions)}）` : ""}`,
+          ),
       ].join("\n");
-      return `<div class="col" title="${esc(tip)}">${segs}</div>`;
+      return `<div class="col${share && b.low ? " low" : ""}" title="${esc(tip)}">${segs}</div>`;
     })
     .join("");
   const legend = `<ul class="legend">${cats
     .map((c) => `<li><span class="key" style="background:${colorOf(cats, c)}"></span>${esc(catLabel(c))}</li>`)
     .join("")}</ul>`;
+  const cell = (b: Model["bars"][number], n: number) =>
+    share ? (b.interventions === 0 ? "—" : fmtPct(n / b.interventions)) : String(n);
   const table = dataTable(
     ["日付", ...cats.map(catLabel), "合計"],
-    model.bars.map((b) => [b.date, ...cats.map((c) => String(b.byCategory[c] ?? 0)), String(b.interventions)]),
+    model.bars.map((b) => [b.date, ...cats.map((c) => cell(b, b.byCategory[c] ?? 0)), String(b.interventions)]),
   );
   return `<section class="card" aria-labelledby="h-cat">
-<h2 id="h-cat">介入の内訳（日ごと）</h2>
+<div class="card-head"><h2 id="h-cat">介入の内訳（日ごと、${share ? "区分ごとの割合" : "件数"}）</h2>${viewNav(model.range.days, view)}</div>
 ${legend}
-${barPlot(model.bars, scale, cols, model.initiatives, (v) => fmtNum(v, 0))}
+${plotFrame(
+  model.bars.map((b) => b.date),
+  scale,
+  `<div class="bars" style="--n:${model.bars.length}">${cols}</div>`,
+  model.initiatives,
+  share ? fmtPct : (v) => fmtNum(v, 0),
+)}
+${share ? `<p class="note">介入が ${model.kpi.lowDayInterventions} 件未満の日は薄く表示する。</p>` : ""}
 ${initiativeList(model.initiatives)}
 ${table}
 </section>`;
 }
 
-/** The frame shared by the bar charts: y grid, columns, initiative lines and date labels. */
-function barPlot(
-  bars: DayBar[],
+/** The frame shared by the charts: y grid, the chart itself, initiative lines and date labels. */
+function plotFrame(
+  dates: string[],
   scale: { max: number; ticks: number[] },
-  cols: string,
+  inner: string,
   initiatives: Initiative[],
   fmtTick: (v: number) => string,
 ): string {
-  const n = bars.length;
+  const n = dates.length;
   const ticks = scale.ticks
     .map((t) => `<div class="tick" style="bottom:${pct(t / scale.max)}"><span>${esc(fmtTick(t))}</span></div>`)
     .join("");
   const marks = initiatives
     .map((ini, i) => {
-      const idx = bars.findIndex((b) => b.date === ini.date);
+      const idx = dates.indexOf(ini.date);
       if (idx === -1) return "";
       return `<div class="mark" style="left:${pct(idx / n)}" title="${esc(`${ini.date} ${ini.name}`)}"><span>${i + 1}</span></div>`;
     })
     .join("");
   const every = Math.max(1, Math.ceil(n / 6));
-  const labels = bars.map((b, i) => `<span>${(n - 1 - i) % every === 0 ? esc(shortDate(b.date)) : ""}</span>`).join("");
+  const labels = dates.map((d, i) => `<span>${(n - 1 - i) % every === 0 ? esc(shortDate(d)) : ""}</span>`).join("");
   return `<div class="plot-wrap">
-<div class="plot">${ticks}<div class="bars" style="--n:${n}">${cols}</div>${marks}</div>
+<div class="plot">${ticks}${inner}${marks}</div>
 <div class="xaxis" style="--n:${n}" aria-hidden="true">${labels}</div>
 </div>`;
+}
+
+// ---- ratios and autonomy over time ----
+
+interface Series {
+  key: keyof WindowStats;
+  label: string;
+  color: string;
+}
+
+const SHARE_SERIES: Series[] = [
+  { key: "extraneousShare", label: "余計な介入の割合", color: "var(--s2)" },
+  { key: "lateNightShare", label: "深夜の介入の割合", color: "var(--s7)" },
+];
+const AUTONOMY_SERIES: Series[] = [{ key: "autonomy", label: "自走度", color: "var(--s1)" }];
+
+function trendChart(model: Model): string {
+  const t = model.trend;
+  const fmtRatio = (v: number | null) => (v === null ? "—" : fmtPct(v));
+  const fmtAuto = (v: number | null) => (v === null ? "—" : fmtNum(v, 1));
+  // Faded days may jump far above the rest; the axis follows the averages and the days that are not faded.
+  const autoMax = Math.max(0, ...t.flatMap((p) => [p.avg.autonomy ?? 0, p.low ? 0 : (p.day.autonomy ?? 0)]));
+  const shareSeries = SHARE_SERIES.map((s) =>
+    s.key === "lateNightShare" ? { ...s, label: `深夜（${hoursLabel(model.kpi.lateNightHours)}）の介入の割合` } : s,
+  );
+  const table = dataTable(
+    [
+      "日付",
+      "介入",
+      "余計な介入（日）",
+      `余計な介入（${WINDOW_DAYS} 日）`,
+      "深夜（日）",
+      `深夜（${WINDOW_DAYS} 日）`,
+      "自走度（日）",
+      `自走度（${WINDOW_DAYS} 日）`,
+    ],
+    t.map((p) => [
+      p.date,
+      String(p.interventions),
+      fmtRatio(p.day.extraneousShare),
+      fmtRatio(p.avg.extraneousShare),
+      fmtRatio(p.day.lateNightShare),
+      fmtRatio(p.avg.lateNightShare),
+      fmtAuto(p.day.autonomy),
+      fmtAuto(p.avg.autonomy),
+    ]),
+  );
+  return `<section class="card" aria-labelledby="h-trend">
+<h2 id="h-trend">比率と自走度の推移</h2>
+<p class="note">線は ${WINDOW_DAYS} 日の移動平均（${WINDOW_DAYS} 日の介入をまとめた割合）、点はその日の値である。介入が ${model.kpi.lowDayInterventions} 件未満の日の点は薄く表示する。</p>
+<h3>割合</h3>
+${lineLegend(shareSeries)}
+${linePlot(t, shareSeries, { max: 1, ticks: [0, 0.25, 0.5, 0.75, 1] }, model.initiatives, fmtPct, fmtRatio)}
+<h3>自走度（介入 1 回あたりのエージェントのターン）</h3>
+${linePlot(t, AUTONOMY_SERIES, niceScale(autoMax), model.initiatives, (v) => fmtNum(v, 1), fmtAuto)}
+${initiativeList(model.initiatives)}
+${table}
+</section>`;
+}
+
+function lineLegend(series: Series[]): string {
+  return `<ul class="legend">${series
+    .map((s) => `<li><span class="key line" style="background:${s.color}"></span>${esc(s.label)}</li>`)
+    .join("")}</ul>`;
+}
+
+/**
+ * The moving averages as lines and the days as points. The lines are an SVG stretched over the plot, with
+ * strokes that keep their width; the points are boxes placed over it, so they stay round at any width.
+ */
+function linePlot(
+  trend: TrendPoint[],
+  series: Series[],
+  scale: { max: number; ticks: number[] },
+  initiatives: Initiative[],
+  fmtTick: (v: number) => string,
+  fmtValue: (v: number | null) => string,
+): string {
+  const n = trend.length;
+  const y = (v: number) => Math.max(0, 100 - (Math.min(v, scale.max) / scale.max) * 100);
+  const paths = series
+    .map((s) => {
+      let d = "";
+      let open = false;
+      trend.forEach((p, i) => {
+        const v = p.avg[s.key];
+        if (v === null) {
+          open = false;
+          return;
+        }
+        d += `${open ? "L" : "M"}${i + 0.5} ${round2(y(v))}`;
+        open = true;
+      });
+      return d === "" ? "" : `<path d="${d}" style="stroke:${s.color}"/>`;
+    })
+    .join("");
+  const points = series
+    .flatMap((s) =>
+      trend.map((p, i) => {
+        const v = p.day[s.key];
+        if (v === null) return "";
+        const tip = `${p.date}（${weekday(p.date)}） ${s.label} ${fmtValue(v)}（${WINDOW_DAYS} 日の平均 ${fmtValue(p.avg[s.key])}） 介入 ${p.interventions}`;
+        return `<span class="pt${p.low ? " low" : ""}" style="left:${pct((i + 0.5) / n)};bottom:${pct(1 - y(v) / 100)};background:${s.color}" title="${esc(tip)}"></span>`;
+      }),
+    )
+    .join("");
+  const inner = `<svg class="lines" viewBox="0 0 ${n} 100" preserveAspectRatio="none" aria-hidden="true">${paths}</svg><div class="pts">${points}</div>`;
+  return plotFrame(
+    trend.map((p) => p.date),
+    scale,
+    inner,
+    initiatives,
+    fmtTick,
+  );
+}
+
+function round2(v: number): number {
+  return Math.round(v * 100) / 100;
 }
 
 function initiativeList(initiatives: Initiative[]): string {
@@ -341,7 +543,13 @@ ${
     ? `<p class="note">価格表に無いモデルの応答が ${t.unpricedResponses} 件あり、その分は費用の見積もりに入っていない。</p>`
     : ""
 }
-${barPlot(model.bars, scale, cols, model.initiatives, fmtTokens)}
+${plotFrame(
+  model.bars.map((b) => b.date),
+  scale,
+  `<div class="bars" style="--n:${model.bars.length}">${cols}</div>`,
+  model.initiatives,
+  fmtTokens,
+)}
 ${initiativeList(model.initiatives)}
 ${table}
 </section>`;
@@ -430,8 +638,12 @@ function fmtNum(v: number, digits: number): string {
 }
 
 function signed(v: number, digits: number): string {
-  const s = Math.abs(v).toFixed(digits);
-  return `${v < 0 ? "−" : "+"}${s}`;
+  return signedWith(v, Math.abs(v).toFixed(digits), (0).toFixed(digits));
+}
+
+/** `±` when the shown size reads as zero, so that a rounded-away change does not look like a rise or a fall. */
+function signedWith(v: number, size: string, zero: string): string {
+  return `${size === zero ? "±" : v < 0 ? "−" : "+"}${size}`;
 }
 
 function pct(f: number): string {
@@ -476,6 +688,7 @@ const CSS = `
 body{margin:0;background:var(--bg);color:var(--text);font:15px/1.6 system-ui,-apple-system,"Hiragino Sans","Noto Sans JP",sans-serif;padding:16px;max-width:1120px;margin-inline:auto}
 h1{font-size:1.4rem;margin:0}
 h2{font-size:1rem;margin:0 0 .75rem}
+h3{font-size:.9rem;margin:1rem 0 .5rem}
 .sub,.meta,.note,footer{color:var(--text-2);font-size:.85rem;margin:0}
 .top{display:flex;flex-wrap:wrap;gap:.75rem;justify-content:space-between;align-items:center}
 .meta{margin:.5rem 0 1rem}
@@ -486,6 +699,7 @@ main{display:grid;gap:16px}
 .range a{padding:.3rem .7rem;color:var(--text);text-decoration:none;font-size:.85rem;border-left:1px solid var(--line)}
 .range a:first-child{border-left:0}
 .range a[aria-current]{background:var(--text);color:var(--surface)}
+.tiles + .note{margin-top:.5rem}
 .tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,15rem),1fr));gap:12px}
 @media (max-width:540px){.tiles{grid-template-columns:1fr 1fr}.tile-value{font-size:1.5rem!important}}
 .tile-label{font-size:.85rem;color:var(--text-2)}
@@ -502,6 +716,15 @@ main{display:grid;gap:16px}
 .bars{position:absolute;inset:0;display:grid;grid-template-columns:repeat(var(--n),1fr);column-gap:max(1px,min(4px,calc(60% / var(--n))));align-items:stretch}
 .col{display:flex;flex-direction:column-reverse;min-width:0}
 .col:hover{background:var(--surface-2)}
+.col.low{opacity:.35}
+.card-head{display:flex;flex-wrap:wrap;gap:.5rem 1rem;justify-content:space-between;align-items:flex-start;margin-bottom:.75rem}
+.card-head h2{margin:0}
+.key.line{height:3px;width:1rem;vertical-align:3px;border-radius:2px}
+.lines{position:absolute;inset:0;width:100%;height:100%;overflow:visible}
+.lines path{fill:none;stroke-width:2.5;vector-effect:non-scaling-stroke;stroke-linejoin:round;stroke-linecap:round}
+.pts{position:absolute;inset:0}
+.pt{position:absolute;width:7px;height:7px;margin:0 0 -3.5px -3.5px;border-radius:50%;border:1px solid var(--surface)}
+.pt.low{opacity:.3}
 .seg{display:block;border-top:2px solid var(--surface)}
 .col .seg:last-child{border-radius:3px 3px 0 0}
 .mark{position:absolute;top:-6px;bottom:0;border-left:2px dashed var(--text);pointer-events:auto}

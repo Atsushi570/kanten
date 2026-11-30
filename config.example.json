@@ -13,7 +13,12 @@
     { "date": "2026-11-20", "name": "Allowed routine commands without asking" },
     { "date": "2026-12-04", "name": "Wrote the done condition into every request" }
   ],
-  "web": { "host": "127.0.0.1", "port": 8787 },
+  "web": {
+    "host": "127.0.0.1",
+    "port": 8787,
+    "lateNightHours": { "from": 22, "to": 3 },
+    "lowDayInterventions": 5
+  },
   "classify": {
     "categories": {
       "ack": { "only": ["sure thing"] },

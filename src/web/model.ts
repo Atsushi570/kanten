@@ -112,19 +112,64 @@ export interface Delta {
   previous: number | null;
 }
 
+/** Categories that count as interventions a person should not have had to make: all but `request`. */
+export const EXTRANEOUS_CATEGORIES = ["operation", "ack", "pushback", "status"] as const;
+
+/** How the screen reads the data. From the `web` part of the config. */
+export interface KpiOptions {
+  lateNightHours: { from: number; to: number };
+  lowDayInterventions: number;
+}
+
+/** Whether a local hour is in the late-night window, which may wrap past midnight. */
+export function isLateNight(hour: number, w: KpiOptions["lateNightHours"]): boolean {
+  return w.from < w.to ? hour >= w.from && hour < w.to : hour >= w.from || hour < w.to;
+}
+
+/**
+ * The KPIs over a window of days. The ratios pool the days: the sum of the numerators over the sum of
+ * the interventions, so a day weighs as much as it has interventions.
+ */
+export interface WindowStats {
+  /** null when no day in the window has a daily file. Days without one count as 0. */
+  interventionsPerDay: number | null;
+  /** Interventions in an extraneous category over all interventions. null with no interventions. */
+  extraneousShare: number | null;
+  /** Agent turns over interventions. null with no interventions. */
+  autonomy: number | null;
+  /** Interventions in the late-night hours over all interventions. null with no interventions. */
+  lateNightShare: number | null;
+}
+
 export interface Headline {
   /** The last 7 days, ending today, and the 7 days before them. */
   week: { from: string; to: string };
+  extraneousShare: Delta;
+  autonomy: Delta;
+  /** The 7-day moving average: interventions of the 7 days over 7. */
   interventionsPerDay: Delta;
-  /** Daily medians weighted by their counts. See `weightedWait`. */
+  lateNightShare: Delta;
+  /** Daily medians weighted by their counts. See `Weighted`. */
   waitMedianMs: Delta;
   /** null when no day in view has outcome data. */
   outcomesPerIntervention: Delta | null;
-  requestShare: Delta;
+}
+
+export interface TrendPoint {
+  date: string;
+  interventions: number;
+  /** Fewer interventions than `lowDayInterventions`: the day's own values are drawn faded. */
+  low: boolean;
+  /** The day's own values. */
+  day: WindowStats;
+  /** The 7 days ending on this date, pooled as in `WindowStats`. */
+  avg: WindowStats;
 }
 
 export interface DayBar {
   date: string;
+  /** Fewer interventions than `lowDayInterventions`. */
+  low: boolean;
   byCategory: Record<string, number>;
   interventions: number;
   tokens: number;
@@ -167,8 +212,10 @@ export interface Model {
   lastDataDate: string | null;
   timezone: string | null;
   headline: Headline;
+  kpi: KpiOptions;
   categories: string[];
   bars: DayBar[];
+  trend: TrendPoint[];
   /** Interventions by weekday (0 = Monday) and local hour. */
   heatmap: number[][];
   projects: ProjectRow[];
@@ -197,10 +244,24 @@ export function parseRange(v: string | null): RangeChoice {
   return (RANGE_CHOICES as readonly unknown[]).includes(n) ? (n as RangeChoice) : DEFAULT_RANGE;
 }
 
-/** The first date the screen needs for a range: the range itself and the two weeks of the headline. */
+/** How the chart of interventions by category shows a day: as shares of 100%, or as counts. */
+export const VIEW_CHOICES = ["share", "count"] as const;
+export type ViewChoice = (typeof VIEW_CHOICES)[number];
+
+export function parseView(v: string | null): ViewChoice {
+  return v === "count" ? "count" : "share";
+}
+
+/** Days in a moving average and in each week of the headline. */
+export const WINDOW_DAYS = 7;
+
+/**
+ * The first date the screen needs for a range: the range itself with the 6 days before it for the moving
+ * averages, and the two weeks of the headline.
+ */
 export function firstDateNeeded(today: string, range: RangeChoice): string | null {
   if (range === "all") return null;
-  return addDays(today, -Math.max(range, 14) + 1);
+  return addDays(today, -Math.max(range + WINDOW_DAYS - 1, 2 * WINDOW_DAYS) + 1);
 }
 
 export function buildModel(input: {
@@ -208,8 +269,9 @@ export function buildModel(input: {
   today: string;
   range: RangeChoice;
   initiatives: Initiative[];
+  kpi: KpiOptions;
 }): Model {
-  const { load, today, range } = input;
+  const { load, today, range, kpi } = input;
   // Files dated after today (a clock set back, a copied data directory) are not shown and must not decide anything.
   const days = new Map([...load.days].filter(([date]) => date <= today));
   const known = [...days.keys()].sort();
@@ -231,6 +293,7 @@ export function buildModel(input: {
     const d = days.get(date);
     return {
       date,
+      low: (d?.totals.interventions ?? 0) < kpi.lowDayInterventions,
       byCategory: { ...(d?.totals.byCategory ?? {}) },
       interventions: d?.totals.interventions ?? 0,
       tokens: d?.totals.tokens.total ?? 0,
@@ -341,9 +404,21 @@ export function buildModel(input: {
     range: { from, to: today, days: range },
     lastDataDate,
     timezone: lastDataDate === null ? null : (days.get(lastDataDate)?.timezone ?? null),
-    headline: headline(days, today, hasOutcomes, outcomeOf),
+    headline: headline(days, today, kpi, hasOutcomes, outcomeOf),
+    kpi,
     categories,
     bars,
+    trend: dates.map((date) => {
+      const d = days.get(date);
+      const interventions = d?.totals.interventions ?? 0;
+      return {
+        date,
+        interventions,
+        low: interventions < kpi.lowDayInterventions,
+        day: windowStats(days, [date], kpi),
+        avg: windowStats(days, datesBetween(addDays(date, -WINDOW_DAYS + 1), date), kpi),
+      };
+    }),
     heatmap,
     projects: projectRows,
     workTypes: workTypeRows,
@@ -364,43 +439,67 @@ export function buildModel(input: {
 function headline(
   days: Map<string, DailyFile>,
   today: string,
+  kpi: KpiOptions,
   hasOutcomes: boolean,
   outcomeOf: (d: DailyFile | undefined) => number,
 ): Headline {
-  const current = datesBetween(addDays(today, -6), today);
-  const previous = datesBetween(addDays(today, -13), addDays(today, -7));
-  const stats = (dates: string[]) => {
+  const current = datesBetween(addDays(today, -WINDOW_DAYS + 1), today);
+  const previous = datesBetween(addDays(today, -2 * WINDOW_DAYS + 1), addDays(today, -WINDOW_DAYS));
+  const extra = (dates: string[]) => {
     let interventions = 0;
-    let request = 0;
     let outcomes = 0;
-    let seen = 0;
     const wait = new Weighted();
     for (const date of dates) {
       const d = days.get(date);
       if (!d) continue;
-      seen++;
-      const t: Metrics = d.totals;
-      interventions += t.interventions;
-      request += t.byCategory.request ?? 0;
+      interventions += d.totals.interventions;
       outcomes += outcomeOf(d);
-      wait.add(t.wait.medianMs, t.wait.count);
+      wait.add(d.totals.wait.medianMs, d.totals.wait.count);
     }
-    return {
-      // A week with no file at all has no data, which is not the same as a week with no interventions.
-      perDay: seen === 0 ? null : interventions / dates.length,
-      wait: wait.value(),
-      outcomes: interventions === 0 ? null : outcomes / interventions,
-      request: interventions === 0 ? null : request / interventions,
-    };
+    return { wait: wait.value(), outcomes: interventions === 0 ? null : outcomes / interventions };
   };
-  const c = stats(current);
-  const p = stats(previous);
+  const c = windowStats(days, current, kpi);
+  const p = windowStats(days, previous, kpi);
+  const ce = extra(current);
+  const pe = extra(previous);
+  const delta = (k: keyof WindowStats): Delta => ({ current: c[k], previous: p[k] });
   return {
     week: { from: current[0] as string, to: today },
-    interventionsPerDay: { current: c.perDay, previous: p.perDay },
-    waitMedianMs: { current: c.wait, previous: p.wait },
-    outcomesPerIntervention: hasOutcomes ? { current: c.outcomes, previous: p.outcomes } : null,
-    requestShare: { current: c.request, previous: p.request },
+    extraneousShare: delta("extraneousShare"),
+    autonomy: delta("autonomy"),
+    interventionsPerDay: delta("interventionsPerDay"),
+    lateNightShare: delta("lateNightShare"),
+    waitMedianMs: { current: ce.wait, previous: pe.wait },
+    outcomesPerIntervention: hasOutcomes ? { current: ce.outcomes, previous: pe.outcomes } : null,
+  };
+}
+
+/** The KPIs over the given dates. See `WindowStats`. */
+export function windowStats(days: Map<string, DailyFile>, dates: string[], kpi: KpiOptions): WindowStats {
+  let interventions = 0;
+  let extraneous = 0;
+  let turns = 0;
+  let lateNight = 0;
+  let seen = 0;
+  for (const date of dates) {
+    const d = days.get(date);
+    if (!d) continue;
+    seen++;
+    const t: Metrics = d.totals;
+    interventions += t.interventions;
+    for (const c of EXTRANEOUS_CATEGORIES) extraneous += num(t.byCategory[c]);
+    turns += num(t.agentTurns?.count);
+    t.byHour.forEach((n, h) => {
+      if (h < 24 && isLateNight(h, kpi.lateNightHours)) lateNight += num(n);
+    });
+  }
+  const share = (n: number) => (interventions === 0 ? null : n / interventions);
+  return {
+    // A window with no file at all has no data, which is not the same as a window with no interventions.
+    interventionsPerDay: seen === 0 ? null : interventions / dates.length,
+    extraneousShare: share(extraneous),
+    autonomy: share(turns),
+    lateNightShare: share(lateNight),
   };
 }
 
