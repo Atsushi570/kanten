@@ -1,7 +1,11 @@
 import type { Initiative } from "../config.ts";
+import type { SessionSource } from "../events.ts";
+import { localDateHour } from "../time.ts";
 import {
+  type CurrentLimit,
   type Delta,
   type Model,
+  type MonthTokens,
   RANGE_CHOICES,
   type RangeChoice,
   type TrendPoint,
@@ -54,7 +58,7 @@ export function renderPage(model: Model, opts: PageOptions = {}): string {
           workTypes(model),
           heatmap(model),
           projects(model, opts.home),
-          tokenChart(model),
+          planUsage(model),
           outcomes(model),
         ].join("\n");
   return `<!doctype html>
@@ -496,38 +500,145 @@ function projects(model: Model, home: string | undefined): string {
   const body = shown
     .map(
       (p) =>
-        `<tr><th scope="row" class="path" title="${esc(p.project)}">${pathCell(shortPath(p.project, home))}</th><td class="n">${p.interventions}</td><td class="n">${p.waitMedianMs === null ? "—" : esc(fmtDuration(p.waitMedianMs))}</td><td class="n">${p.waitP90Ms === null ? "—" : esc(fmtDuration(p.waitP90Ms))}</td><td class="n">${p.away}</td><td class="n">${esc(fmtTokens(p.tokens))}</td><td class="n"${p.unpricedResponses > 0 ? ` title="${esc(`価格表に無いモデルの応答 ${p.unpricedResponses} 件を含まない`)}"` : ""}>${esc(fmtUsd(p.costUsd))}${p.unpricedResponses > 0 ? " 以上" : ""}</td></tr>`,
+        `<tr><th scope="row" class="path" title="${esc(p.project)}">${pathCell(shortPath(p.project, home))}</th><td class="n">${p.interventions}</td><td class="n">${p.waitMedianMs === null ? "—" : esc(fmtDuration(p.waitMedianMs))}</td><td class="n">${p.waitP90Ms === null ? "—" : esc(fmtDuration(p.waitP90Ms))}</td><td class="n">${p.away}</td><td class="n">${esc(fmtTokens(p.tokens))}</td>${model.cost ? `<td class="n"${p.unpricedResponses > 0 ? ` title="${esc(`価格表に無いモデルの応答 ${p.unpricedResponses} 件を含まない`)}"` : ""}>${esc(fmtUsd(p.costUsd))}${p.unpricedResponses > 0 ? " 以上" : ""}</td>` : ""}</tr>`,
     )
     .join("");
   return `<section class="card" aria-labelledby="h-proj">
 <h2 id="h-proj">待ち時間の長いプロジェクト・ワークスペース</h2>
 <div class="table-wrap"><table>
-<thead><tr><th scope="col">作業ディレクトリ</th><th scope="col" class="n">介入</th><th scope="col" class="n">待ち時間の中央値</th><th scope="col" class="n">90%</th><th scope="col" class="n">離席</th><th scope="col" class="n">トークン</th><th scope="col" class="n">費用</th></tr></thead>
+<thead><tr><th scope="col">作業ディレクトリ</th><th scope="col" class="n">介入</th><th scope="col" class="n">待ち時間の中央値</th><th scope="col" class="n">90%</th><th scope="col" class="n">離席</th><th scope="col" class="n">トークン</th>${model.cost ? `<th scope="col" class="n">費用</th>` : ""}</tr></thead>
 <tbody>${body}</tbody>
 </table></div>
 ${rows.length > shown.length ? `<p class="note">ほか ${rows.length - shown.length} 件</p>` : ""}
 </section>`;
 }
 
-// ---- tokens ----
+// ---- plan usage ----
+
+const SOURCE_LABEL: Record<SessionSource, string> = { "claude-code": "Claude Code", codex: "Codex" };
+const SOURCE_COLOR: Record<SessionSource, string> = { "claude-code": "var(--s1)", codex: "var(--s2)" };
+
+/** The plans' usage limits and the tokens, for people on a flat-rate plan rather than paying per token. */
+function planUsage(model: Model): string {
+  return `<section aria-labelledby="h-plan">
+<h2 id="h-plan" class="section-title">プランの利用状況</h2>
+<div class="stack">
+${limitTiles(model)}
+${weeklyChart(model)}
+${tokenChart(model)}
+</div>
+</section>`;
+}
+
+function limitTiles(model: Model): string {
+  const sources = model.plan.sources;
+  if (sources.length === 0) {
+    return `<div class="card"><h3 class="flush">利用上限の使用率</h3><p class="note">使用率の記録がまだ無い。Claude Code は statusLine から <code>kanten statusline-record</code> を呼ぶと、Codex は設定で <code>codex.enabled</code> を有効にして <code>kanten collect</code> を実行すると記録される。</p></div>`;
+  }
+  const tz = model.timezone ?? "UTC";
+  const tiles = sources.flatMap((s) =>
+    (
+      [
+        ["週の枠", s.sevenDay],
+        ["5 時間の枠", s.fiveHour],
+      ] as const
+    ).map(([label, w]) => limitTile(`${SOURCE_LABEL[s.source]}・${label}`, w, SOURCE_COLOR[s.source], tz)),
+  );
+  return `<div class="tiles">${tiles.join("")}</div>
+<p class="note">使用率は、プランの利用上限に対する割合である。上限はトークン数では公開されていない。Codex の値は <code>kanten collect</code> を実行したときに取り込む。</p>`;
+}
+
+function limitTile(label: string, w: CurrentLimit | null, color: string, tz: string): string {
+  if (w === null) {
+    return `<div class="card tile"><div class="tile-label">${esc(label)}</div><div class="tile-value">—</div><span class="delta">記録なし</span></div>`;
+  }
+  const value = w.reset ? "リセット済み" : `${fmtNum(w.usedPercent, 0)}%`;
+  const detail = w.reset
+    ? `${fmtDateTime(w.resetsAt, tz)} にリセット。その前の値 ${fmtNum(w.usedPercent, 0)}%（${fmtDateTime(w.at, tz)} 時点）`
+    : `リセット ${fmtDateTime(w.resetsAt, tz)}（${fmtDateTime(w.at, tz)} 時点）`;
+  const meter = w.reset
+    ? ""
+    : `<div class="meter" role="img" aria-label="${esc(`${fmtNum(w.usedPercent, 0)}%`)}"><span style="width:${pct(w.usedPercent / 100)};background:${color}"></span></div>`;
+  return `<div class="card tile"><div class="tile-label">${esc(label)}</div><div class="tile-value${w.reset ? " small" : ""}">${esc(value)}</div>${meter}<span class="delta">${esc(detail)}</span></div>`;
+}
+
+/** The weekly window's use over the range: a line per window, rising from 0 at its start and dropping at its reset. */
+function weeklyChart(model: Model): string {
+  const sources = model.plan.sources.filter((s) => s.weekly.length > 0);
+  if (sources.length === 0) return "";
+  const n = model.bars.length;
+  const y = (v: number) => round2(100 - Math.min(100, Math.max(0, v)));
+  const paths = sources
+    .flatMap((s) =>
+      s.weekly.map((seg) => {
+        const d = seg.points.map((p, i) => `${i === 0 ? "M" : "L"}${round2(p.x)} ${y(p.usedPercent)}`).join("");
+        return `<path d="${d}" style="stroke:${SOURCE_COLOR[s.source]}"/>`;
+      }),
+    )
+    .join("");
+  const last = sources
+    .map((s) => {
+      const p = s.weekly.at(-1)?.points.at(-1);
+      if (!p) return "";
+      return `<span class="pt" style="left:${pct(p.x / n)};bottom:${pct(p.usedPercent / 100)};background:${SOURCE_COLOR[s.source]}" title="${esc(`${SOURCE_LABEL[s.source]} 最後の値 ${fmtNum(p.usedPercent, 0)}%`)}"></span>`;
+    })
+    .join("");
+  const inner = `<svg class="lines" viewBox="0 0 ${n} 100" preserveAspectRatio="none" aria-hidden="true">${paths}</svg><div class="pts">${last}</div>`;
+  const shown = sources.map((s) => s.source);
+  const table = dataTable(
+    ["日付", ...shown.map((src) => SOURCE_LABEL[src])],
+    model.plan.weeklyByDay.map((d) => [
+      d.date,
+      ...shown.map((src) => {
+        const v = d.bySource[src];
+        return v === undefined ? "—" : `${fmtNum(v, 0)}%`;
+      }),
+    ]),
+  );
+  return `<section class="card" aria-labelledby="h-weekly">
+<h3 id="h-weekly" class="flush">週の枠の使用率の推移</h3>
+<ul class="legend">${shown.map((src) => `<li><span class="key line" style="background:${SOURCE_COLOR[src]}"></span>${esc(SOURCE_LABEL[src])}</li>`).join("")}</ul>
+${plotFrame(
+  model.bars.map((b) => b.date),
+  { max: 100, ticks: [0, 25, 50, 75, 100] },
+  inner,
+  model.initiatives,
+  (v) => `${v}%`,
+)}
+<p class="note">線は記録した使用率をつないだもので、週の枠がリセットされると 0 から始まる。表はその日の最後の値である。</p>
+${table}
+</section>`;
+}
+
+const TOKEN_KINDS = [
+  ["input", "入力", "var(--s1)"],
+  ["output", "出力", "var(--s2)"],
+  ["cache", "キャッシュ", "var(--s3)"],
+] as const;
 
 function tokenChart(model: Model): string {
   const scale = niceScale(Math.max(0, ...model.bars.map((b) => b.tokens)));
   const max = scale.max;
   const cols = model.bars
     .map((b) => {
-      const tip = `${b.date}（${weekday(b.date)}） ${fmtTokens(b.tokens)} トークン ・ ${fmtUsd(b.costUsd)}`;
-      const h =
-        b.tokens > 0 ? `<span class="seg" style="height:${pct(b.tokens / max)};background:var(--seq)"></span>` : "";
-      return `<div class="col" title="${esc(tip)}">${h}</div>`;
+      const tip = [
+        `${b.date}（${weekday(b.date)}） ${fmtTokens(b.tokens)} トークン${model.cost ? ` ・ ${fmtUsd(b.costUsd)}` : ""}`,
+        ...TOKEN_KINDS.map(([k, label]) => `${label} ${fmtTokens(b.tokenKinds[k])}`),
+      ].join("\n");
+      const segs = TOKEN_KINDS.filter(([k]) => b.tokenKinds[k] > 0)
+        .map(
+          ([k, , color]) =>
+            `<span class="seg" style="height:${pct(b.tokenKinds[k] / max)};background:${color}"></span>`,
+        )
+        .join("");
+      return `<div class="col" title="${esc(tip)}">${segs}</div>`;
     })
     .join("");
   const t = model.totals;
-  const facts = [
-    ["合計", `${fmtTokens(t.tokens)} トークン`],
-    ["費用の見積もり", t.unpricedResponses > 0 ? `${fmtUsd(t.costUsd)} 以上` : fmtUsd(t.costUsd)],
-    ["介入 1 回あたり", t.interventions === 0 ? "—" : `${fmtTokens(t.tokens / t.interventions)} トークン`],
-  ];
+  const facts = [["期間の合計", `${fmtTokens(t.tokens)} トークン`]];
+  if (model.cost)
+    facts.push(["費用の見積もり", t.unpricedResponses > 0 ? `${fmtUsd(t.costUsd)} 以上` : fmtUsd(t.costUsd)]);
+  facts.push(["介入 1 回あたり", t.interventions === 0 ? "—" : `${fmtTokens(t.tokens / t.interventions)} トークン`]);
   if (t.outcomes !== null) {
     facts.push([
       model.outcomes?.unit === "mergedPrs" ? "マージされた PR 1 件あたり" : "完了した項目 1 件あたり",
@@ -535,17 +646,24 @@ function tokenChart(model: Model): string {
     ]);
   }
   const table = dataTable(
-    ["日付", "トークン", "費用（米ドル）"],
-    model.bars.map((b) => [b.date, String(b.tokens), b.costUsd.toFixed(2)]),
+    ["日付", ...TOKEN_KINDS.map(([, label]) => label), "合計", ...(model.cost ? ["費用（米ドル）"] : [])],
+    model.bars.map((b) => [
+      b.date,
+      ...TOKEN_KINDS.map(([k]) => String(b.tokenKinds[k])),
+      String(b.tokens),
+      ...(model.cost ? [b.costUsd.toFixed(2)] : []),
+    ]),
   );
   return `<section class="card" aria-labelledby="h-tok">
-<h2 id="h-tok">トークンの推移（日ごと）</h2>
+<h3 id="h-tok" class="flush">トークンの推移（日ごと）</h3>
+${monthTable(model.plan.month)}
 <dl class="facts">${facts.map(([k, v]) => `<div><dt>${esc(k as string)}</dt><dd>${esc(v as string)}</dd></div>`).join("")}</dl>
 ${
-  t.unpricedResponses > 0
+  model.cost && t.unpricedResponses > 0
     ? `<p class="note">価格表に無いモデルの応答が ${t.unpricedResponses} 件あり、その分は費用の見積もりに入っていない。</p>`
     : ""
 }
+<ul class="legend">${TOKEN_KINDS.map(([, label, color]) => `<li><span class="key" style="background:${color}"></span>${label}</li>`).join("")}</ul>
 ${plotFrame(
   model.bars.map((b) => b.date),
   scale,
@@ -553,9 +671,34 @@ ${plotFrame(
   model.initiatives,
   fmtTokens,
 )}
+<p class="note">キャッシュは、キャッシュへの書き込みと読み込みの合計である。</p>
 ${initiativeList(model.initiatives)}
 ${table}
 </section>`;
+}
+
+/** This month so far next to the month before up to the same day, as a guide for the month. */
+function monthTable(m: { current: MonthTokens; previous: MonthTokens }): string {
+  const span = (x: MonthTokens) => `${shortDate(x.from)}〜${shortDate(x.to)}`;
+  const row = (label: string, x: MonthTokens) =>
+    `<tr><th scope="row">${esc(label)}<span class="dir">${esc(span(x))}${x.daysWithData === 0 ? " ・ データなし" : ""}</span></th>${[
+      x.tokens.input,
+      x.tokens.output,
+      x.tokens.cache,
+      x.tokens.total,
+    ]
+      .map((v) => `<td class="n">${x.daysWithData === 0 ? "—" : esc(fmtTokens(v))}</td>`)
+      .join("")}</tr>`;
+  const { current, previous } = m;
+  const ratio =
+    current.daysWithData > 0 && previous.daysWithData > 0 && previous.tokens.total > 0
+      ? `<p class="note spaced">今月の合計は、前の月の同じ日までの ${fmtPct(current.tokens.total / previous.tokens.total)} である。</p>`
+      : "";
+  return `<div class="table-wrap"><table>
+<thead><tr><th scope="col">今月の合計</th><th scope="col" class="n">入力</th><th scope="col" class="n">出力</th><th scope="col" class="n">キャッシュ</th><th scope="col" class="n">合計</th></tr></thead>
+<tbody>${row("今月", current)}${row("前の月の同じ日まで", previous)}</tbody>
+</table></div>
+${ratio}`;
 }
 
 // ---- outcomes ----
@@ -651,6 +794,12 @@ function signedWith(v: number, size: string, zero: string): string {
 
 function pct(f: number): string {
   return `${Math.round(f * 10000) / 100}%`;
+}
+
+/** `12/4（木）01:07` in the given time zone. */
+function fmtDateTime(ts: string, tz: string): string {
+  const l = localDateHour(ts, tz);
+  return `${shortDate(l.date)}（${weekday(l.date)}）${String(l.hour).padStart(2, "0")}:${String(l.minute).padStart(2, "0")}`;
 }
 
 function shortDate(date: string): string {
@@ -765,6 +914,12 @@ tbody th{font-weight:500}
 .facts dt{font-size:.8rem;color:var(--text-2)}
 .facts dd{margin:0;font-weight:600;font-variant-numeric:tabular-nums}
 .warn{border-color:var(--bad)}
-.empty code,footer code{background:var(--surface-2);padding:0 .3rem;border-radius:4px}
+.stack{display:grid;gap:16px}
+.flush{margin-top:0}
+.note.spaced{margin:.5rem 0 1rem}
+.tile-value.small{font-size:1.25rem;line-height:1.9}
+.meter{height:.5rem;border-radius:4px;background:var(--surface-2);overflow:hidden;margin:.25rem 0 .35rem}
+.meter span{display:block;height:100%}
+.empty code,.note code,footer code{background:var(--surface-2);padding:0 .3rem;border-radius:4px}
 footer{margin-top:1.5rem;display:grid;gap:.25rem}
 `;

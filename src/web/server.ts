@@ -1,7 +1,8 @@
 import { createServer, type Server } from "node:http";
 import { homedir } from "node:os";
 import type { Initiative } from "../config.ts";
-import { localDateHour } from "../time.ts";
+import { readLimitSamples } from "../limits.ts";
+import { addDays, localDateHour } from "../time.ts";
 import { buildModel, firstDateNeeded, type KpiOptions, loadDaily, parseRange, parseView } from "./model.ts";
 import { renderPage } from "./page.ts";
 
@@ -10,6 +11,8 @@ export interface ServeOptions {
   timezone: string;
   initiatives: Initiative[];
   kpi: KpiOptions;
+  /** Show the cost estimate. Off when `pricing.enabled` is false. */
+  cost: boolean;
   /** For tests. Defaults to the clock. */
   now?: () => number;
   home?: string;
@@ -58,10 +61,23 @@ export function createWebServer(opts: ServeOptions): Server {
     }
     let html: string;
     try {
-      const today = localDateHour(now(), opts.timezone).date;
+      const at = now();
+      const today = localDateHour(at, opts.timezone).date;
       const range = parseRange(url.searchParams.get("days"));
-      const load = loadDaily(opts.dataDir, firstDateNeeded(today, range));
-      const model = buildModel({ load, today, range, initiatives: opts.initiatives, kpi: opts.kpi });
+      const first = firstDateNeeded(today, range);
+      const load = loadDaily(opts.dataDir, first);
+      const model = buildModel({
+        load,
+        today,
+        range,
+        initiatives: opts.initiatives,
+        kpi: opts.kpi,
+        // The readings are kept per UTC day, which may start a day before the local one.
+        limits: readLimitSamples(opts.dataDir, first === null ? null : addDays(first, -1)),
+        timezone: opts.timezone,
+        now: new Date(at).toISOString(),
+        cost: opts.cost,
+      });
       html = renderPage(model, { home, view: parseView(url.searchParams.get("view")) });
     } catch (err) {
       res.writeHead(500, { ...SECURITY_HEADERS, "content-type": "text/plain; charset=utf-8" });

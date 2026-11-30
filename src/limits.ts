@@ -1,0 +1,190 @@
+import { appendFileSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import type { SessionSource } from "./events.ts";
+
+/**
+ * How much of a plan's usage limit was used, as the agent reported it. Plans publish their limits only
+ * as a share of a time window (5 hours and 7 days), not as a number of tokens.
+ */
+export interface LimitWindow {
+  /** 0 to 100. */
+  usedPercent: number;
+  /** ISO 8601 in UTC. */
+  resetsAt: string;
+}
+
+export interface LimitWindows {
+  fiveHour: LimitWindow | null;
+  sevenDay: LimitWindow | null;
+}
+
+/** One reading of the limits. A line of `limits/YYYY-MM-DD.jsonl`. */
+export interface LimitSample extends LimitWindows {
+  id: string;
+  /** ISO 8601 in UTC: when the agent reported it. */
+  ts: string;
+  source: SessionSource;
+}
+
+export const WINDOW_MS = { fiveHour: 5 * 60 * 60_000, sevenDay: 7 * 24 * 60 * 60_000 } as const;
+
+/** Whether two readings say the same thing, whenever they were taken. */
+export function sameWindows(a: LimitWindows, b: LimitWindows): boolean {
+  return JSON.stringify([a.fiveHour, a.sevenDay]) === JSON.stringify([b.fiveHour, b.sevenDay]);
+}
+
+/**
+ * The limits in the JSON that Claude Code passes to a statusLine command on stdin:
+ * `rate_limits.five_hour` and `rate_limits.seven_day`, each with `used_percentage` and `resets_at` (epoch
+ * seconds). Null when neither is there, as before the first reply of a session or on a plan without them.
+ */
+export function claudeCodeLimits(input: unknown): LimitWindows | null {
+  const limits = obj(obj(input)?.rate_limits);
+  if (limits === null) return null;
+  const fiveHour = limitWindow(obj(limits.five_hour)?.used_percentage, obj(limits.five_hour)?.resets_at);
+  const sevenDay = limitWindow(obj(limits.seven_day)?.used_percentage, obj(limits.seven_day)?.resets_at);
+  return fiveHour === null && sevenDay === null ? null : { fiveHour, sevenDay };
+}
+
+/**
+ * The limits in a Codex `token_count` event: `rate_limits.primary` and `secondary`, each with
+ * `used_percent`, `window_minutes` and `resets_at` (epoch seconds). A window is placed by its length, not
+ * by its name. Limits of another kind than Codex's own (`limit_id` other than `codex`) are left out.
+ */
+export function codexLimits(rateLimits: unknown): LimitWindows | null {
+  const limits = obj(rateLimits);
+  if (limits === null) return null;
+  if (limits.limit_id !== undefined && limits.limit_id !== null && limits.limit_id !== "codex") return null;
+  const out: LimitWindows = { fiveHour: null, sevenDay: null };
+  for (const key of ["primary", "secondary"]) {
+    const w = obj(limits[key]);
+    const minutes = w?.window_minutes;
+    const slot = minutes === 300 ? "fiveHour" : minutes === 10_080 ? "sevenDay" : null;
+    if (slot === null) continue;
+    out[slot] = limitWindow(w?.used_percent, w?.resets_at);
+  }
+  return out.fiveHour === null && out.sevenDay === null ? null : out;
+}
+
+function limitWindow(used: unknown, resetsAt: unknown): LimitWindow | null {
+  if (typeof used !== "number" || !Number.isFinite(used) || typeof resetsAt !== "number" || !Number.isFinite(resetsAt))
+    return null;
+  const at = new Date(resetsAt * 1000);
+  if (Number.isNaN(at.getTime())) return null;
+  return { usedPercent: Math.min(100, Math.max(0, used)), resetsAt: at.toISOString() };
+}
+
+export function limitsFile(dataDir: string, utcDate: string): string {
+  return join(dataDir, "limits", `${utcDate}.jsonl`);
+}
+
+/**
+ * Append readings to the files of their UTC days. A reading whose id is already in its file is not
+ * written again, so reading the same log twice adds nothing.
+ */
+export function appendLimitSamples(dataDir: string, samples: LimitSample[]): void {
+  const byDay = new Map<string, LimitSample[]>();
+  for (const s of samples) {
+    const day = s.ts.slice(0, 10);
+    byDay.set(day, [...(byDay.get(day) ?? []), s]);
+  }
+  for (const [day, list] of byDay) {
+    const file = limitsFile(dataDir, day);
+    const ids = new Set(readSamples(file).map((s) => s.id));
+    const lines = list.filter((s) => !ids.has(s.id) && ids.add(s.id)).map((s) => JSON.stringify(s));
+    if (lines.length === 0) continue;
+    mkdirSync(join(dataDir, "limits"), { recursive: true });
+    appendFileSync(file, `${lines.join("\n")}\n`);
+  }
+}
+
+/**
+ * Append a Claude Code reading, unless it says the same as the last Claude Code reading of its day.
+ * The status line is redrawn many times a minute, and the limits change far less often.
+ */
+export function recordClaudeCodeLimits(dataDir: string, windows: LimitWindows, now: Date): boolean {
+  const ts = now.toISOString();
+  const file = limitsFile(dataDir, ts.slice(0, 10));
+  const last = readSamples(file)
+    .filter((s) => s.source === "claude-code")
+    .at(-1);
+  if (last && sameWindows(last, windows)) return false;
+  const sample: LimitSample = { id: `claude-code:limits:${ts}`, ts, source: "claude-code", ...windows };
+  mkdirSync(join(dataDir, "limits"), { recursive: true });
+  appendFileSync(file, `${JSON.stringify(sample)}\n`);
+  return true;
+}
+
+/** Remove the readings of one source, to write them again from its logs. Readings of other sources stay. */
+export function dropLimitSamples(dataDir: string, source: SessionSource): void {
+  for (const name of limitFileNames(dataDir)) {
+    const file = join(dataDir, "limits", name);
+    const raw = readFileSync(file, "utf8");
+    const kept = raw.split("\n").filter((l) => l !== "" && parseSample(l)?.source !== source);
+    if (kept.length === raw.split("\n").filter((l) => l !== "").length) continue;
+    const tmp = `${file}.tmp-${process.pid}`;
+    writeFileSync(tmp, kept.length === 0 ? "" : `${kept.join("\n")}\n`);
+    renameSync(tmp, file);
+  }
+}
+
+/** Readings from the UTC day `from` on (all when null), oldest first. Lines that cannot be read are skipped. */
+export function readLimitSamples(dataDir: string, from: string | null): LimitSample[] {
+  return limitFileNames(dataDir)
+    .filter((name) => from === null || name.slice(0, 10) >= from)
+    .flatMap((name) => readSamples(join(dataDir, "limits", name)))
+    .sort((a, b) => a.ts.localeCompare(b.ts));
+}
+
+function limitFileNames(dataDir: string): string[] {
+  try {
+    return readdirSync(join(dataDir, "limits"))
+      .filter((n) => /^\d{4}-\d{2}-\d{2}\.jsonl$/.test(n))
+      .sort();
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw err;
+  }
+}
+
+function readSamples(file: string): LimitSample[] {
+  let raw: string;
+  try {
+    raw = readFileSync(file, "utf8");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw err;
+  }
+  return raw.split("\n").flatMap((l) => {
+    const s = l === "" ? null : parseSample(l);
+    return s === null ? [] : [s];
+  });
+}
+
+/** A line written by kanten, checked so that a damaged line is skipped rather than breaking the screen. */
+function parseSample(line: string): LimitSample | null {
+  let v: unknown;
+  try {
+    v = JSON.parse(line);
+  } catch {
+    return null;
+  }
+  const o = obj(v);
+  if (o === null || typeof o.id !== "string" || typeof o.ts !== "string" || Number.isNaN(Date.parse(o.ts))) return null;
+  if (o.source !== "claude-code" && o.source !== "codex") return null;
+  const win = (w: unknown): LimitWindow | null | undefined => {
+    if (w === null) return null;
+    const x = obj(w);
+    if (x === null || typeof x.usedPercent !== "number" || typeof x.resetsAt !== "string") return undefined;
+    if (Number.isNaN(Date.parse(x.resetsAt))) return undefined;
+    return { usedPercent: x.usedPercent, resetsAt: x.resetsAt };
+  };
+  const fiveHour = win(o.fiveHour);
+  const sevenDay = win(o.sevenDay);
+  if (fiveHour === undefined || sevenDay === undefined) return null;
+  return { id: o.id, ts: o.ts, source: o.source, fiveHour, sevenDay };
+}
+
+function obj(v: unknown): Record<string, unknown> | null {
+  return typeof v === "object" && v !== null && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
+}

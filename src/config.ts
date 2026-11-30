@@ -15,7 +15,8 @@ export interface Config {
   excludeProjects: string[];
   /** Gaps longer than this are counted as "away" and left out of the wait statistics. */
   awayThresholdMinutes: number;
-  pricing: { fetch: boolean };
+  /** `enabled: false` turns the cost estimate off: no price table is fetched and no cost is written or shown. */
+  pricing: { enabled: boolean; fetch: boolean };
   claudeCode: {
     projectsDirs: string[];
     injectedPrompts: PromptRule[];
@@ -167,7 +168,7 @@ export function parseConfig(raw: unknown, env: NodeJS.ProcessEnv = process.env, 
     "orca",
   ]);
   const pricing = asObject(top.pricing ?? {}, `${where}: pricing`);
-  checkKeys(pricing, `${where}: pricing`, ["fetch"]);
+  checkKeys(pricing, `${where}: pricing`, ["enabled", "fetch"]);
   const cc = asObject(top.claudeCode ?? {}, `${where}: claudeCode`);
   checkKeys(cc, `${where}: claudeCode`, [
     "projectsDirs",
@@ -250,7 +251,10 @@ export function parseConfig(raw: unknown, env: NodeJS.ProcessEnv = process.env, 
     since,
     excludeProjects: optStrings(top.excludeProjects, `${where}: excludeProjects`),
     awayThresholdMinutes: away,
-    pricing: { fetch: optBool(pricing.fetch, `${where}: pricing.fetch`) ?? true },
+    pricing: {
+      enabled: optBool(pricing.enabled, `${where}: pricing.enabled`) ?? true,
+      fetch: optBool(pricing.fetch, `${where}: pricing.fetch`) ?? true,
+    },
     claudeCode: {
       projectsDirs:
         cc.projectsDirs === undefined

@@ -5,7 +5,8 @@ import { aggregateDay, type OutcomeSource, outcomeKey } from "./aggregate/daily.
 import type { Classifier } from "./classify/index.ts";
 import { KeywordClassifier } from "./classify/keywords.ts";
 import { type Config, DEFAULT_INJECTED_PROMPTS, excludeMatcher } from "./config.ts";
-import type { KantenEvent, OutcomeEvent } from "./events.ts";
+import type { KantenEvent, OutcomeEvent, RateLimitsEvent } from "./events.ts";
+import { appendLimitSamples, dropLimitSamples, type LimitSample } from "./limits.ts";
 import { loadPricing } from "./pricing/index.ts";
 import { type FileState, readClaudeCode } from "./sources/claude-code/read.ts";
 import { type CodexFileState, readCodex } from "./sources/codex/read.ts";
@@ -85,6 +86,8 @@ export async function collect(config: Config, opts: CollectOptions = {}): Promis
     if (!opts.rebuild) warn("settings changed since the last run; reading every log again");
     rmSync(join(dataDir, "events"), { recursive: true, force: true });
     rmSync(join(dataDir, "daily"), { recursive: true, force: true });
+    // Codex's readings are read again from its logs. Claude Code's come from the status line and cannot be.
+    dropLimitSamples(dataDir, "codex");
     // Outcomes are kept, and so is what GitHub and Orca were last seen to be: Orca's past cannot be read again.
     const { github, orca } = state?.sources ?? {};
     const previousOutcomeSources = state?.outcomeSources;
@@ -154,7 +157,11 @@ export async function collect(config: Config, opts: CollectOptions = {}): Promis
     malformedLines += codex.malformedLines;
   }
   if (malformedLines > 0) warn(`skipped ${malformedLines} lines that were not valid JSON`);
-  appendEvents(dataDir, logEvents);
+  appendEvents(
+    dataDir,
+    logEvents.filter((e) => e.type !== "rate-limits"),
+  );
+  appendLimitSamples(dataDir, logEvents.filter((e): e is RateLimitsEvent => e.type === "rate-limits").map(limitSample));
 
   const outcomes: OutcomeEvent[] = [];
   const outcomeSources: OutcomeSource[] = [];
@@ -212,12 +219,14 @@ export async function collect(config: Config, opts: CollectOptions = {}): Promis
     .sort()
     .filter((d) => since === null || d >= since);
   if (days.length > 0) {
-    const pricing = await loadPricing({
-      fetch: config.pricing.fetch,
-      dataDir,
-      warn,
-      ...(opts.fetchImpl ? { fetchImpl: opts.fetchImpl } : {}),
-    });
+    const pricing = config.pricing.enabled
+      ? await loadPricing({
+          fetch: config.pricing.fetch,
+          dataDir,
+          warn,
+          ...(opts.fetchImpl ? { fetchImpl: opts.fetchImpl } : {}),
+        })
+      : null;
     mkdirSync(join(dataDir, "daily"), { recursive: true });
     for (const day of days) {
       const around = [addDays(day, -1), day, addDays(day, 1)];
@@ -260,7 +269,7 @@ export async function collect(config: Config, opts: CollectOptions = {}): Promis
  * arrives only now, on the other side of midnight; the copy's day has to drop it.
  */
 function affectedDays(dataDir: string, events: KantenEvent[], tz: string): string[] {
-  const days = new Set(events.map((e) => localDateHour(e.ts, tz).date));
+  const days = new Set(events.filter((e) => e.type !== "rate-limits").map((e) => localDateHour(e.ts, tz).date));
   const messageIds = new Set<string>();
   const utcDays = new Set<string>();
   for (const e of events) {
@@ -280,8 +289,9 @@ function affectedDays(dataDir: string, events: KantenEvent[], tz: string): strin
 function fingerprintOf(config: Config, classifier: string): string {
   // The price table, the data place, the initiatives and the server settings do not change what is read or counted.
   // GitHub and Orca are asked again every run and do not change how the logs are read.
+  // Turning the cost estimate on or off does: every daily file has to get its cost, or lose it.
   const {
-    pricing: _pricing,
+    pricing: { fetch: _fetch, ...pricing },
     dataDir: _dataDir,
     initiatives: _initiatives,
     web: _web,
@@ -290,9 +300,21 @@ function fingerprintOf(config: Config, classifier: string): string {
     ...rest
   } = config;
   return createHash("sha256")
-    .update(JSON.stringify({ rest, classifier, defaults: DEFAULT_INJECTED_PROMPTS }))
+    .update(
+      JSON.stringify(
+        // Left out while it is on, so that a data directory from before the setting is not read again.
+        pricing.enabled
+          ? { rest, classifier, defaults: DEFAULT_INJECTED_PROMPTS }
+          : { rest, classifier, defaults: DEFAULT_INJECTED_PROMPTS, pricing },
+      ),
+    )
     .digest("hex")
     .slice(0, 16);
+}
+
+/** What is kept of a reading: no session and no working directory, as they are not needed to show it. */
+function limitSample(e: RateLimitsEvent): LimitSample {
+  return { id: e.id, ts: e.ts, source: "codex", fiveHour: e.fiveHour, sevenDay: e.sevenDay };
 }
 
 function readState(path: string): State | null {

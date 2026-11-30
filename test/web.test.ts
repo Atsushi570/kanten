@@ -534,8 +534,9 @@ test("small helpers", () => {
   assert.equal(parseRange("7"), 28);
   assert.equal(parseRange(null), 28);
   // The range, the 6 days before it for the moving averages, and at least the two weeks of the headline.
-  assert.equal(firstDateNeeded("2026-11-30", 14), "2026-11-11");
-  assert.equal(firstDateNeeded("2026-11-30", 28), "2026-10-28");
+  // The month before is needed for the tokens of the month; a longer range reaches further back.
+  assert.equal(firstDateNeeded("2026-11-30", 14), "2026-10-01");
+  assert.equal(firstDateNeeded("2026-11-30", 90), "2026-08-27");
   assert.equal(firstDateNeeded("2026-11-30", "all"), null);
   assert.equal(parseView("count"), "count");
   assert.equal(parseView(null), "share");
@@ -557,6 +558,7 @@ test("the server answers the page, a health check, and nothing else", async () =
   mkdirSync(join(dir, "daily"));
   writeFileSync(join(dir, "daily", "2026-11-30.json"), JSON.stringify(day("2026-11-30", 3, 1, 1000)));
   const server = createWebServer({
+    cost: true,
     dataDir: dir,
     timezone: "UTC",
     kpi: KPI,

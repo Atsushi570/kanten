@@ -11,8 +11,9 @@
   daily/YYYY-MM-DD.json     日ごとのデータ。画面はこれを読む
   events/YYYY-MM-DD.jsonl   ログから作った出来事。UTC の日付ごとに 1 行 1 件で追記する
   outcomes/YYYY-MM-DD.jsonl GitHub と Orca から読んだ成果。UTC の日付ごとに追記する（有効にしたときだけ）
+  limits/YYYY-MM-DD.jsonl   プランの利用上限の使用率。UTC の日付ごとに追記する。画面はこれも読む
   state.json                ファイルごとの読み終えた位置、GitHub と Orca を前回どこまで読んだか、前回の実行の結果
-  pricing/                  取得した価格表の写し（取得を有効にしたときだけ）
+  pricing/                  取得した価格表の写し（費用の見積もりと取得を有効にしたときだけ）
 ```
 
 どのファイルにもメッセージの本文は入らない。入るのは件数・分類・時刻・トークン数と、作業ディレクトリのパス、GitHub のリポジトリ名である。
@@ -26,7 +27,7 @@
   "schemaVersion": 1,
   "date": "2026-11-13",
   "timezone": "America/Denver",
-  "pricingSource": "fetched",        // "fetched"・"cached"・"bundled" のどれか
+  "pricingSource": "fetched",        // "fetched"・"cached"・"bundled" のどれか。費用の見積もりを止めたときは null
   "totals": { /* Metrics */ },
   "projects": { "/work/alpha": { /* Metrics */ } },   // 作業ディレクトリごと
   "sources": { "claude-code": { /* Metrics */ }, "codex": { /* Metrics */ } },   // ログの種類ごと
@@ -69,8 +70,8 @@
 | `apiResponsesPerIntervention` | `apiResponses ÷ interventions`（小数 2 桁）。介入が 0 件なら `null` |
 | `agentTurns` | Claude Code の `turn_duration` の行の数と、`durationMs` の合計 |
 | `tokens` | `input`・`output`・`cacheCreation5m`・`cacheCreation1h`・`cacheRead` と、その合計の `total` |
-| `costUsd` | 費用の見積もり（米ドル）。価格表に無いモデルの分は入らない。価格表は Claude のモデルだけなので、Codex の分は入らない |
-| `unpricedResponses` | 価格表に無いモデルの応答の数 |
+| `costUsd` | 費用の見積もり（米ドル）。価格表に無いモデルの分は入らない。価格表は Claude のモデルだけなので、Codex の分は入らない。`pricing.enabled` が `false` なら 0 |
+| `unpricedResponses` | 価格表に無いモデルの応答の数。`pricing.enabled` が `false` なら 0 |
 
 数え方の決まりは次のとおりである。
 
@@ -124,6 +125,7 @@ Codex のログも同じ出来事に直して同じファイルに追記する�
 | `injected` | `turn_trigger` が `exec` などのもの。人のターンでも、続く `UserMessage` の本文が差し込まれた指示のルールに当たったもの | 同上 |
 | `interrupt` | `turn_aborted` で `reason` が `interrupted` のもの | `codex:<スレッド ID>:abort:<ターン ID>` |
 | `turn` | `task_complete` の `duration_ms` | `codex:<スレッド ID>:done:<ターン ID>` |
+| `rate-limits` | `token_count` の `rate_limits`。上の「プランの利用上限の使用率」の形で `limits/` に書き、`events/` には書かない | `codex:<スレッド ID>:limits:<時刻>` |
 | `response` | `token_usage_record`。これが無い古いファイルでは `token_count` の `last_token_usage`（累計が前の行と同じものは捨てる） | `codex:response:<response_id>`（`response_id` が無ければ `codex:<スレッド ID>:record:<時刻>`）、`token_count` からは `codex:<スレッド ID>:running:<時刻>` |
 
 `token_count` から作った応答は、そのターンが終わるまで `state.json` に持っておく。同じターンに `token_usage_record` が来たら捨て、来なければターンの終わりに出来事として書く。`token_usage_record` より前に `token_count` が書かれたファイルで、同じ応答を 2 度数えないためである。
@@ -142,6 +144,37 @@ GitHub と Orca の成果は `outcomes/` に別に置く。型は `src/events.ts
 | `automation-run` | 自動実行。`runId`・`status` | `orca:run:<実行 ID>:<状態>` |
 
 同じ成果（自動実行は同じ実行、ほかは同じ `id`）の最後の行と内容がまったく同じ行は書かない。内容の違う行（読み直した PR のチェックの結果が変わった、自動実行の状態が変わったなど）は足し、後の行を使う。
+
+## プランの利用上限の使用率（`limits/YYYY-MM-DD.jsonl`）
+
+定額のプランの利用上限は、トークン数では公開されていない。エージェントが報告する、5 時間の枠と週の枠に対する使用率だけが分かる。kanten は、その値が変わるたびに 1 行を、読んだ時刻の UTC の日付のファイルに追記する。
+
+```jsonc
+{
+  "id": "claude-code:limits:2026-11-30T06:20:00.000Z",
+  "ts": "2026-11-30T06:20:00.000Z",          // 読んだ時刻
+  "source": "claude-code",                   // "claude-code" か "codex"
+  "fiveHour": { "usedPercent": 12, "resetsAt": "2026-11-30T10:00:00.000Z" },   // 5 時間の枠。無ければ null
+  "sevenDay": { "usedPercent": 56, "resetsAt": "2026-12-03T09:36:00.000Z" }    // 週の枠。無ければ null
+}
+```
+
+`usedPercent` は 0〜100、`resetsAt` はその枠がリセットされる時刻（UTC の ISO8601）である。作業ディレクトリ・セッション・本文は入らない。
+
+収集元ごとの読み方は次のとおりである。
+
+- Codex：`codex.enabled` が `true` のとき、`collect` がセッションのログの `token_count` の出来事から `rate_limits` を読む。`primary` と `secondary` のうち、`window_minutes` が 300 のものを 5 時間の枠、10080 のものを週の枠にする。`limit_id` が `codex` 以外の上限は読まない。同じスレッドの前の行と値が同じなら書かない。`id` は `codex:<スレッド ID>:limits:<時刻>` で、同じ `id` の行は 2 度書かない。対象外のプロジェクトのセッションと、`since` より前の分は残さない。読み直しのときは Codex の行を消して、ログから書き直す
+- Claude Code：セッションのログに使用率は無い。statusLine のコマンドに渡る JSON の `rate_limits.five_hour`・`rate_limits.seven_day`（`used_percentage` と `resets_at`）を、`kanten statusline-record` が書く。Pro・Max などのプランで、セッションの最初の応答のあとから値が入る。同じ日のファイルの、前の Claude Code の行と値が同じなら書かない。後から読み直せないので、読み直しでも消さない
+
+### statusline-record
+
+```sh
+kanten statusline-record [--config <path>] [-- <command> [args...]]
+```
+
+標準入力の JSON から `rate_limits` だけを取り出して `limits/` に書き、`--` の後のコマンドに同じ標準入力を渡して実行する。コマンドの標準出力はそのまま出し、終了コードもそのまま返す。そのため、今の statusLine のコマンドを `--` の後ろに書けば、表示は変わらない。コマンドを書かなければ何も出さずに 0 で終わる。
+
+設定が読めない、標準入力が JSON でない、`limits/` に書けない、といったときは、標準エラーに警告を出すだけで、コマンドはいつもどおり実行する。statusLine の表示を消さないためである。`rate_limits` が無い入力では何も書かない。
 
 ## 介入の分類
 
@@ -229,7 +262,7 @@ interface Classifier {
 
 `kanten serve` は、日ごとのデータを読んで 1 枚の HTML を返すサーバーを立てる。待ち受けの初期値は `127.0.0.1:8787` で、同じマシンからしか開けない。LAN に公開するときは、前に Caddy などのリバースプロキシを置く。例は [README の「常駐させる」](../README.md#常駐させる) にある。
 
-サーバーはリクエストのたびに `daily/` を読み直すので、`collect` が書いた結果は再読み込みで画面に出る。HTML と CSS はサーバーが組み立て、JavaScript も外部のファイル（CDN のライブラリやフォント）も使わない。Content-Security-Policy でスクリプトとほかのオリジンへの接続を禁じている。グラフは CSS の grid と flex で描くので、スマホの幅でも文字が縮まない。グラフの数字は、各グラフの下の「数字で見る」に表で出す。
+サーバーはリクエストのたびに `daily/` と `limits/` を読み直すので、`collect` と `statusline-record` が書いた結果は再読み込みで画面に出る。HTML と CSS はサーバーが組み立て、JavaScript も外部のファイル（CDN のライブラリやフォント）も使わない。Content-Security-Policy でスクリプトとほかのオリジンへの接続を禁じている。グラフは CSS の grid と flex で描くので、スマホの幅でも文字が縮まない。グラフの数字は、各グラフの下の「数字で見る」に表で出す。
 
 返すのは次の 3 つだけである。
 
@@ -250,12 +283,17 @@ interface Classifier {
 | 仕事の種類 | `byWorkType` の種類ごとの介入数・割合・差し戻しの数（`byCategory.pushback`）・差し戻しの割合と、内訳の帯 |
 | 曜日 × 時刻 | `byHour` を日付の曜日ごとに足したヒートマップ |
 | プロジェクト | `projects` の作業ディレクトリごとの介入数・待ち時間の中央値と 90 パーセンタイル・離席の数・トークン・費用。待ち時間の中央値の長い順に 25 件まで出す。価格表に無いモデルの応答があったプロジェクトの費用には「以上」を付ける |
-| トークン | `tokens.total` の日ごとの棒グラフと、期間の合計・費用の見積もり・介入 1 回あたりと成果 1 件あたりのトークン数。価格表に無いモデルの応答（`unpricedResponses`）があれば、費用に「以上」を付け、その件数を書く |
+| プランの利用状況 | `limits/` の使用率と、日ごとのトークン。下の 3 つからなる |
+| 　利用上限の使用率 | Claude Code と Codex それぞれの、週の枠と 5 時間の枠の最後の値と、リセットの時刻・読んだ時刻。リセットの時刻を過ぎていれば「リセット済み」と出し、その前の値を添える。記録が 1 件も無ければ、記録の始め方を出す |
+| 　週の枠の使用率の推移 | 期間の中の週の枠の使用率を、収集元ごとに線でつなぐ。枠ごとに別の線にし、枠の始まり（リセットの時刻の 7 日前）が期間の中なら 0 から始める。リセットの時刻が 10 分以内の行は同じ枠とみなす。表は日ごとの最後の値 |
+| 　トークン | `tokens` の日ごとの積み上げ棒グラフ（入力・出力・キャッシュ。キャッシュは `cacheCreation5m`・`cacheCreation1h`・`cacheRead` の合計）。今月の 1 日から今日までの合計と、前の月の 1 日から同じ日まで（前の月が短ければ月末まで）の合計を、入力・出力・キャッシュ・合計に分けて並べる。期間の合計・費用の見積もり・介入 1 回あたりと成果 1 件あたりのトークン数も出す。価格表に無いモデルの応答（`unpricedResponses`）があれば、費用に「以上」を付け、その件数を書く |
 | 成果 | 期間のマージされた PR・そのうち手でマージした数・完了した項目・完了した自動実行の合計 |
 
 「新規依頼・判断」以外の 4 つの区分を余計な介入とするのは、人がエージェントに仕事を渡すための介入ではなく、エージェントが自分で進められれば要らなかった介入だからである。`unclassified` と、設定で足した区分は、分母の介入には入るが、余計な介入には入らない。介入の絶対数は稼働の多い日と少ない日で大きく動くので、施策の効果は割合と自走度で比べる。
 
 複数の日をまとめた待ち時間は、日ごとの中央値（90 パーセンタイル）を `wait.count` で重み付けした平均にする。日ごとのデータには待ち時間の一つひとつが残らないので、期間の本当の中央値は求められない。
+
+`pricing.enabled` が `false` なら、画面には費用の数字（プロジェクトの表の費用の列、費用の見積もり、日ごとの費用）も、価格表に無いモデルの応答の注意書きも出さない。
 
 成果は、#5 の追加の収集元が日ごとのデータに書く `outcomes` から読む。期間に `outcomes` のある日が 1 日も無ければ、介入 1 回あたりの成果、成果 1 件あたりのトークン数、成果の欄を出さない。「成果 1 件」は、`outcomes.github` のある日が 1 日でもあればマージされた PR（`github.mergedPrs`）、無ければ完了した項目（`orca.itemsCompleted`）とする。PR と項目を足すと、同じ仕事を 2 度数えることがあるからである。
 
@@ -270,6 +308,7 @@ JSON で書き、`--config` で場所を渡す。渡さなければ `$XDG_CONFIG
 | `since` | なし | この日（手元の日付）より前の出来事を残さない。判定は出来事の時刻で行い、ファイルの更新時刻では読み飛ばさない。重複の判定のため前日の出来事も残すが、前日の日ごとのデータは書かない。`--since` で上書きできる |
 | `excludeProjects` | `[]` | 対象外にする作業ディレクトリのパターン。`*` は 1 階層、`**` は何階層でも当たる。ディレクトリに当たれば、その下も対象外になる。`~` はホームに置き換える |
 | `awayThresholdMinutes` | `480` | これを超える待ち時間を離席とみなす |
+| `pricing.enabled` | `true` | 費用を見積もるか。`false` なら価格表を取りに行かず、日ごとのデータに費用を書かず、画面に費用を出さない。定額のプランで使っていて、API の価格に換算した費用に意味が無いときに使う |
 | `pricing.fetch` | `true` | LiteLLM の価格表を 1 日 1 回取りに行くか。`false` なら同梱の写しを使う |
 | `claudeCode.projectsDirs` | 下を参照 | ログを読むディレクトリ。初期値は `CLAUDE_CONFIG_DIR`（カンマ区切り）の下の `projects`、無ければ `~/.config/claude/projects` と `~/.claude/projects` のうち存在するもの。並べたディレクトリが 1 つでも無ければ、ほかを読んだうえで終了コード 1 で終わる |
 | `claudeCode.injectedPrompts` | `[]` | 差し込まれた指示とみなすルール。文字列は書き出し、`{"regex": "..."}` は正規表現で当てる。行頭の空白は除いてから当てる |
@@ -296,7 +335,7 @@ JSON で書き、`--config` で場所を渡す。渡さなければ `$XDG_CONFIG
 | `orca.command` | `"orca"` | 実行する `orca` のパス |
 | `orca.completedStatuses` | `["completed"]` | 完了とみなすワークスペースの状態 |
 
-ログの読み方や数え方に関わる項目（`pricing`・`dataDir`・`initiatives`・`web`・`github`・`orca` 以外のすべて）を変えると、次の実行で全部のログを読み直す。そのとき警告を 1 行出す。読み直しでは `events/` と `daily/` を作り直すが、`outcomes/` は消さず、成果だけがある日の日ごとのデータも作り直す。Orca の過去の状態は後から読めないからである。`github.enabled` か `orca.enabled` を変えると、成果のある日の日ごとのデータを全部作り直し、`outcomes` の欄を今有効な収集元だけにする。`github.repos` か `github.excludeRepos` を変えると、すでに書いた PR は今の設定で数え直し、次の検索は 1 回目と同じ日から始める。
+ログの読み方や数え方に関わる項目（`pricing.fetch`・`dataDir`・`initiatives`・`web`・`github`・`orca` 以外のすべて。`pricing.enabled` も含む）を変えると、次の実行で全部のログを読み直す。そのとき警告を 1 行出す。読み直しでは `events/` と `daily/` と `limits/` の Codex の行を作り直すが、`outcomes/` と `limits/` の Claude Code の行は消さず、成果だけがある日の日ごとのデータも作り直す。Orca の過去の状態は後から読めないからである。`github.enabled` か `orca.enabled` を変えると、成果のある日の日ごとのデータを全部作り直し、`outcomes` の欄を今有効な収集元だけにする。`github.repos` か `github.excludeRepos` を変えると、すでに書いた PR は今の設定で数え直し、次の検索は 1 回目と同じ日から始める。
 
 ## 終了コード
 

@@ -1,6 +1,7 @@
 import { UNCLASSIFIED } from "../../classify/index.ts";
 import type { PromptRule } from "../../config.ts";
 import type { KantenEvent, ResponseEvent, Usage } from "../../events.ts";
+import { codexLimits, type LimitWindows, sameWindows } from "../../limits.ts";
 import { compileRule } from "../claude-code/parse.ts";
 
 export interface CodexParseOptions {
@@ -29,6 +30,8 @@ export interface CodexParseState {
   running: ResponseEvent[];
   /** Thread total of the last token count used, to skip repeats. */
   lastTotal: number | null;
+  /** The last usage limits written, to skip repeats. Missing in states saved before limits were read. */
+  lastLimits?: LimitWindows | null;
 }
 
 export const INITIAL_CODEX_STATE: CodexParseState = {
@@ -42,9 +45,11 @@ export const INITIAL_CODEX_STATE: CodexParseState = {
   hasRecords: false,
   running: [],
   lastTotal: null,
+  lastLimits: null,
 };
 
 type Row = Record<string, unknown>;
+type SessionBase = { ts: string; sessionId: string; project: string; source: "codex" };
 
 /**
  * Turns rows of a Codex rollout file into the same events as Claude Code's. See docs/research.md,
@@ -89,7 +94,7 @@ export class CodexParser {
     }
   }
 
-  #base(ts: string) {
+  #base(ts: string): SessionBase | null {
     if (this.state.threadId === null) return null;
     return { ts, sessionId: this.state.threadId, project: this.state.cwd, source: "codex" as const };
   }
@@ -146,25 +151,36 @@ export class CodexParser {
         return out;
       }
       case "token_count": {
+        const out = this.#limits(p.rate_limits, base);
         // Older files have only these running counts. Files with per-response records repeat them here.
-        if (this.state.hasRecords) return null;
+        if (this.state.hasRecords) return out;
         const info = obj(p.info);
         const last = obj(info?.last_token_usage);
         const total = obj(info?.total_token_usage)?.total_tokens;
-        if (!last) return null;
+        if (!last) return out;
         if (typeof total === "number") {
-          if (total === this.state.lastTotal) return null;
+          if (total === this.state.lastTotal) return out;
           this.state.lastTotal = total;
         }
         this.state.running = [
           ...this.state.running,
           this.#response(`codex:${base.sessionId}:running:${ts}`, null, last, ts),
         ];
-        return null;
+        return out;
       }
       default:
         return null;
     }
+  }
+
+  /** The plan's usage limits, when they differ from the last ones written for this thread. */
+  #limits(rateLimits: unknown, base: SessionBase): KantenEvent[] | null {
+    const windows = codexLimits(rateLimits);
+    if (windows === null) return null;
+    const last = this.state.lastLimits ?? null;
+    if (last !== null && sameWindows(last, windows)) return null;
+    this.state.lastLimits = windows;
+    return [{ ...base, id: `codex:${base.sessionId}:limits:${base.ts}`, type: "rate-limits", ...windows }];
   }
 
   #record(p: Row, ts: string): KantenEvent[] | null {
