@@ -1,0 +1,29 @@
+{
+  "timezone": "America/Denver",
+  "since": "2026-01-01",
+  "excludeProjects": ["~/private/**", "/work/clients/*/confidential"],
+  "awayThresholdMinutes": 480,
+  "pricing": { "fetch": true },
+  "claudeCode": {
+    "injectedPrompts": ["Daily check from my-scheduler:", { "regex": "^\\[bot-[a-z]+\\]" }],
+    "useDefaultInjectedPrompts": true,
+    "countSdkPrompts": false
+  },
+  "initiatives": [
+    { "date": "2026-11-20", "name": "Allowed routine commands without asking" },
+    { "date": "2026-12-04", "name": "Wrote the done condition into every request" }
+  ],
+  "web": { "host": "127.0.0.1", "port": 8787 },
+  "classify": {
+    "categories": {
+      "ack": { "only": ["sure thing"] },
+      "pushback": { "contains": ["not like that"] }
+    },
+    "workTypes": {
+      "docs": { "projects": ["~/work/handbook"] }
+    }
+  },
+  "codex": { "enabled": true },
+  "github": { "enabled": true, "excludeRepos": ["example-org/private-notes"], "lookbackDays": 30 },
+  "orca": { "enabled": false, "completedStatuses": ["completed"] }
+}
