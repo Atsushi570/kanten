@@ -25,7 +25,20 @@ export interface Config {
   };
   /** Additions to the bundled keywords of the classifier, or replacements of them. */
   classify: ClassifyConfig;
+  /** Changes tried to cut interventions. The screen draws a line on each date. */
+  initiatives: Initiative[];
+  /** Where `kanten serve` listens. Loopback by default; publishing to a LAN is left to a reverse proxy. */
+  web: { host: string; port: number };
 }
+
+export interface Initiative {
+  /** Local date (YYYY-MM-DD) the change started. */
+  date: string;
+  name: string;
+}
+
+export const DEFAULT_WEB_HOST = "127.0.0.1";
+export const DEFAULT_WEB_PORT = 8787;
 
 export class ConfigError extends Error {}
 
@@ -106,6 +119,8 @@ export function parseConfig(raw: unknown, env: NodeJS.ProcessEnv = process.env, 
     "pricing",
     "claudeCode",
     "classify",
+    "initiatives",
+    "web",
   ]);
   const pricing = asObject(top.pricing ?? {}, `${where}: pricing`);
   checkKeys(pricing, `${where}: pricing`, ["fetch"]);
@@ -133,6 +148,19 @@ export function parseConfig(raw: unknown, env: NodeJS.ProcessEnv = process.env, 
     throw new ConfigError(`${where}: awayThresholdMinutes: must be a positive number`);
   }
 
+  const web = asObject(top.web ?? {}, `${where}: web`);
+  checkKeys(web, `${where}: web`, ["host", "port"]);
+  const host = optString(web.host, `${where}: web.host`) ?? DEFAULT_WEB_HOST;
+  if (host === "") throw new ConfigError(`${where}: web.host: must not be empty`);
+  const port = web.port ?? DEFAULT_WEB_PORT;
+  if (typeof port !== "number" || !Number.isInteger(port) || port < 0 || port > 65535) {
+    throw new ConfigError(`${where}: web.port: must be an integer from 0 to 65535`);
+  }
+
+  const initiatives = optArray(top.initiatives, `${where}: initiatives`).map((r, i) =>
+    parseInitiative(r, `${where}: initiatives[${i}]`),
+  );
+
   const injectedPrompts = optArray(cc.injectedPrompts, `${where}: claudeCode.injectedPrompts`).map((r, i) =>
     parseRule(r, `${where}: claudeCode.injectedPrompts[${i}]`),
   );
@@ -156,7 +184,19 @@ export function parseConfig(raw: unknown, env: NodeJS.ProcessEnv = process.env, 
       countSdkPrompts: optBool(cc.countSdkPrompts, `${where}: claudeCode.countSdkPrompts`) ?? false,
     },
     classify: parseClassifyConfig(top.classify ?? {}, `${where}: classify`),
+    initiatives: initiatives.sort((a, b) => a.date.localeCompare(b.date)),
+    web: { host, port },
   };
+}
+
+function parseInitiative(r: unknown, where: string): Initiative {
+  const o = asObject(r, where);
+  checkKeys(o, where, ["date", "name"]);
+  if (typeof o.date !== "string") throw new ConfigError(`${where}: date must be a string`);
+  checkDate(o.date, `${where}: date`);
+  if (typeof o.name !== "string" || o.name.trim() === "")
+    throw new ConfigError(`${where}: name must be a non-empty string`);
+  return { date: o.date, name: o.name.trim() };
 }
 
 export function checkDate(s: string, where: string): void {

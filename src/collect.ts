@@ -162,7 +162,8 @@ function affectedDays(dataDir: string, events: KantenEvent[], tz: string): strin
 }
 
 function fingerprintOf(config: Config, classifier: string): string {
-  const { pricing: _pricing, dataDir: _dataDir, ...rest } = config;
+  // The price table, the data place, the initiatives and the server settings do not change what is read or counted.
+  const { pricing: _pricing, dataDir: _dataDir, initiatives: _initiatives, web: _web, ...rest } = config;
   return createHash("sha256")
     .update(JSON.stringify({ rest, classifier, defaults: DEFAULT_INJECTED_PROMPTS }))
     .digest("hex")

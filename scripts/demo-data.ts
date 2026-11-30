@@ -1,0 +1,180 @@
+#!/usr/bin/env node
+/**
+ * Write made-up daily files and a config that points at them, to look at the screen without real logs.
+ * Every value comes from a seeded random generator; nothing is read from the machine.
+ *
+ *   node scripts/demo-data.ts <dir> [--end YYYY-MM-DD] [--days 56] [--no-outcomes]
+ *   node src/cli.ts serve --config <dir>/config.json
+ */
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { parseArgs } from "node:util";
+import { DAILY_SCHEMA_VERSION, type Metrics } from "../src/aggregate/daily.ts";
+import { addDays } from "../src/time.ts";
+import type { DailyFile } from "../src/web/model.ts";
+
+const { values, positionals } = parseArgs({
+  options: {
+    end: { type: "string" },
+    days: { type: "string", default: "56" },
+    "no-outcomes": { type: "boolean", default: false },
+  },
+  allowPositionals: true,
+});
+const dir = positionals[0];
+if (dir === undefined) {
+  process.stderr.write("usage: node scripts/demo-data.ts <dir> [--end YYYY-MM-DD] [--days 56] [--no-outcomes]\n");
+  process.exit(2);
+}
+const end = values.end ?? new Date().toISOString().slice(0, 10);
+const days = Number(values.days);
+const start = addDays(end, -days + 1);
+const initiativeA = addDays(start, Math.floor(days * 0.35));
+const initiativeB = addDays(start, Math.floor(days * 0.7));
+
+let seed = 20261113;
+function rand(): number {
+  // mulberry32
+  seed = (seed + 0x6d2b79f5) | 0;
+  let t = seed;
+  t = Math.imul(t ^ (t >>> 15), t | 1);
+  t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+}
+const int = (lo: number, hi: number) => lo + Math.floor(rand() * (hi - lo + 1));
+
+const PROJECTS: [string, string][] = [
+  ["/home/demo/orca/workspaces/shop/dev-cart", "dev"],
+  ["/home/demo/orca/workspaces/shop/dev-search", "dev"],
+  ["/home/demo/orca/workspaces/shop/incident-checkout", "incident"],
+  ["/home/demo/orca/workspaces/handbook/docs-onboarding", "docs"],
+  ["/home/demo/orca/workspaces/data/research-latency", "research"],
+  ["/home/demo/work/notes", "discussion"],
+  ["/home/demo/work/scratch", "question"],
+];
+const CATEGORY_WEIGHTS = (phase: number): [string, number][] => [
+  ["request", 0.38 + 0.08 * phase],
+  ["operation", 0.2 - 0.03 * phase],
+  ["ack", 0.24 - 0.04 * phase],
+  ["pushback", 0.1 - 0.01 * phase],
+  ["status", 0.08],
+];
+
+function pick(weights: [string, number][]): string {
+  const total = weights.reduce((s, [, w]) => s + w, 0);
+  let r = rand() * total;
+  for (const [k, w] of weights) {
+    r -= w;
+    if (r <= 0) return k;
+  }
+  return (weights.at(-1) as [string, number])[0];
+}
+
+function emptyMetrics(): Metrics {
+  return {
+    interventions: 0,
+    interrupts: 0,
+    injectedPrompts: 0,
+    byCategory: {},
+    byWorkType: {},
+    byHour: Array.from({ length: 24 }, () => 0),
+    wait: { count: 0, medianMs: null, p90Ms: null, away: 0, noPriorReply: 0 },
+    apiResponses: 0,
+    apiResponsesPerIntervention: null,
+    agentTurns: { count: 0, durationMs: 0 },
+    tokens: { input: 0, output: 0, cacheCreation5m: 0, cacheCreation1h: 0, cacheRead: 0, total: 0 },
+    costUsd: 0,
+    unpricedResponses: 0,
+  };
+}
+
+const HOURS = [9, 10, 10, 11, 11, 13, 14, 14, 15, 15, 16, 17, 20, 21, 22];
+
+mkdirSync(join(dir, "daily"), { recursive: true });
+for (let date = start; date <= end; date = addDays(date, 1)) {
+  const weekend = [0, 6].includes(new Date(`${date}T00:00:00Z`).getUTCDay());
+  const phase = date >= initiativeB ? 2 : date >= initiativeA ? 1 : 0;
+  const base = weekend ? int(0, 12) : int(28, 52) - phase * 8;
+  if (base === 0) continue;
+  const totals = emptyMetrics();
+  const projects: Record<string, Metrics> = {};
+  const waits = new Map<string, number[]>();
+  for (let i = 0; i < base; i++) {
+    const [project, workType] = PROJECTS[
+      Math.min(PROJECTS.length - 1, Math.floor(rand() ** 1.6 * PROJECTS.length))
+    ] as [string, string];
+    const category = pick(CATEGORY_WEIGHTS(phase));
+    const hour = HOURS[int(0, HOURS.length - 1)] as number;
+    const waitMs = Math.round((30 + rand() ** 2 * (1800 - phase * 400)) * 1000);
+    projects[project] ??= emptyMetrics();
+    const m = projects[project];
+    for (const t of [totals, m]) {
+      t.interventions++;
+      t.byCategory[category] = (t.byCategory[category] ?? 0) + 1;
+      t.byWorkType[workType] ??= { interventions: 0, byCategory: {} };
+      const w = t.byWorkType[workType];
+      w.interventions++;
+      w.byCategory[category] = (w.byCategory[category] ?? 0) + 1;
+      t.byHour[hour] = (t.byHour[hour] ?? 0) + 1;
+    }
+    for (const key of ["", project]) {
+      const list = waits.get(key) ?? [];
+      list.push(waitMs);
+      waits.set(key, list);
+    }
+    const responses = int(4, 14) + phase * 3;
+    const tokens = responses * int(30_000, 60_000);
+    for (const t of [totals, m]) {
+      t.apiResponses += responses;
+      t.tokens.cacheRead += Math.round(tokens * 0.9);
+      t.tokens.input += Math.round(tokens * 0.02);
+      t.tokens.output += Math.round(tokens * 0.03);
+      t.tokens.cacheCreation5m += Math.round(tokens * 0.05);
+      t.tokens.total =
+        t.tokens.cacheRead + t.tokens.input + t.tokens.output + t.tokens.cacheCreation5m + t.tokens.cacheCreation1h;
+      t.costUsd = Math.round(t.tokens.total * 0.0000006 * 100) / 100;
+    }
+  }
+  for (const [key, list] of waits) {
+    const t = key === "" ? totals : (projects[key] as Metrics);
+    const sorted = list.sort((a, b) => a - b);
+    t.wait.count = sorted.length;
+    t.wait.medianMs = sorted[Math.floor(sorted.length / 2)] ?? null;
+    t.wait.p90Ms = sorted[Math.floor(sorted.length * 0.9)] ?? null;
+    t.apiResponsesPerIntervention = Math.round((t.apiResponses / t.interventions) * 100) / 100;
+  }
+  const daily: DailyFile = {
+    schemaVersion: DAILY_SCHEMA_VERSION,
+    date,
+    timezone: "UTC",
+    pricingSource: "bundled",
+    totals,
+    projects,
+    models: {},
+  };
+  if (!values["no-outcomes"]) {
+    const merged = weekend ? int(0, 1) : int(2, 6) + phase;
+    daily.outcomes = {
+      github: { mergedPrs: merged, manualMerges: Math.min(merged, int(0, 2)) },
+      orca: { itemsCompleted: int(0, 4), automationRuns: { completed: int(1, 6) } },
+    };
+  }
+  writeFileSync(join(dir, "daily", `${date}.json`), `${JSON.stringify(daily, null, 2)}\n`);
+}
+
+writeFileSync(
+  join(dir, "config.json"),
+  `${JSON.stringify(
+    {
+      timezone: "UTC",
+      dataDir: resolve(dir),
+      initiatives: [
+        { date: initiativeA, name: "作り物の施策 A：確認の要らない操作を許可した" },
+        { date: initiativeB, name: "作り物の施策 B：完了の条件を依頼に書いた" },
+      ],
+    },
+    null,
+    2,
+  )}\n`,
+);
+process.stdout.write(`wrote made-up data for ${start} to ${end} in ${resolve(dir)}\n`);

@@ -2,12 +2,14 @@
 import { parseArgs } from "node:util";
 import pkg from "../package.json" with { type: "json" };
 import { collect } from "./collect.ts";
-import { ConfigError, checkDate, defaultConfigPath, loadConfig } from "./config.ts";
+import { type Config, ConfigError, checkDate, defaultConfigPath, loadConfig } from "./config.ts";
+import { createWebServer } from "./web/server.ts";
 
 const USAGE = `kanten ${pkg.version}
 
 Usage:
   kanten collect [options]   Read new agent logs and write the daily data
+  kanten serve [options]     Serve the screen that shows the daily data
   kanten --help              Show this help
   kanten --version           Show the version
 
@@ -15,6 +17,11 @@ Options for collect:
   --config <path>      Config file (default: ${defaultConfigPath()})
   --since <YYYY-MM-DD> Skip events before this local date (overrides "since" in the config)
   --rebuild            Forget what was read before and read every log again
+
+Options for serve:
+  --config <path>      Config file (default: ${defaultConfigPath()})
+  --host <address>     Address to listen on (overrides "web.host"; default 127.0.0.1)
+  --port <number>      Port to listen on (overrides "web.port"; default 8787)
 
 Exit codes: 0 done, 1 a source failed (the rest is still written), 2 bad arguments or config.
 See docs/research.md for the design and docs/data.md for the output.
@@ -62,6 +69,59 @@ async function runCollect(args: string[]): Promise<number> {
   return result.ok ? 0 : 1;
 }
 
+function readConfig(path: string | undefined): Config {
+  try {
+    return loadConfig(path);
+  } catch (err) {
+    if (err instanceof ConfigError) fail(err.message);
+    throw err;
+  }
+}
+
+async function runServe(args: string[]): Promise<number> {
+  let values: { config?: string | undefined; host?: string | undefined; port?: string | undefined };
+  try {
+    ({ values } = parseArgs({
+      args,
+      options: { config: { type: "string" }, host: { type: "string" }, port: { type: "string" } },
+      strict: true,
+      allowPositionals: false,
+    }));
+  } catch (err) {
+    fail(`${(err as Error).message}\n\n${USAGE}`);
+  }
+  const config = readConfig(values.config);
+  const host = values.host ?? config.web.host;
+  if (host === "") fail("--host: must not be empty");
+  let port = config.web.port;
+  if (values.port !== undefined) {
+    port = Number(values.port);
+    if (!/^\d+$/.test(values.port) || port > 65535)
+      fail(`--port: expected a number from 0 to 65535, got ${values.port}`);
+  }
+
+  const server = createWebServer({
+    dataDir: config.dataDir,
+    timezone: config.timezone,
+    initiatives: config.initiatives,
+  });
+  return await new Promise<number>((resolve) => {
+    server.once("error", (err) => {
+      process.stderr.write(`kanten: cannot listen on ${host}:${port}: ${err.message}\n`);
+      resolve(1);
+    });
+    server.listen(port, host, () => {
+      const addr = server.address();
+      const shown = typeof addr === "object" && addr !== null ? addr.port : port;
+      const urlHost = host.includes(":") ? `[${host}]` : host;
+      process.stdout.write(`serving ${config.dataDir} on http://${urlHost}:${shown}/\n`);
+    });
+    const stop = () => server.close(() => resolve(0));
+    process.once("SIGINT", stop);
+    process.once("SIGTERM", stop);
+  });
+}
+
 const [first, ...rest] = process.argv.slice(2);
 
 if (first === undefined || first === "--help" || first === "-h") {
@@ -70,6 +130,8 @@ if (first === undefined || first === "--help" || first === "-h") {
   process.stdout.write(`${pkg.version}\n`);
 } else if (first === "collect") {
   process.exitCode = await runCollect(rest);
+} else if (first === "serve") {
+  process.exitCode = await runServe(rest);
 } else {
   process.stderr.write(`kanten: unknown argument: ${first}\n\n${USAGE}`);
   process.exitCode = 2;

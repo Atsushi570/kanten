@@ -216,6 +216,7 @@ src/
   classify/           介入の内訳の分類。口は #3、中身は #4
   aggregate/          日ごとの集計（#3）
   pricing/            価格表の取得と費用の見積もり（#3）
+  web/                画面のデータの読み込み・HTML の組み立て・待ち受け（#6）
 test/
   fixtures/           作り物のログ
   *.test.ts
@@ -223,7 +224,7 @@ docs/
   research.md         この文書
 ```
 
-Web 画面（#6）は、依存が大きく違うので、そのときに pnpm のワークスペースで別のパッケージにする。今は 1 つのパッケージにしておく。
+Web 画面（#6）は、当初は依存が大きく違うと見込み、pnpm のワークスペースで別のパッケージにするつもりだった。実際には、サーバーが HTML と CSS を組み立てるだけで足り、依存もビルドも要らなかったので、`src/web/` に置いて 1 つのパッケージのままにした。理由は [data.md の「画面」](data.md#画面) に書いた。
 
 ### activity-weaver から流用するもの
 
@@ -242,7 +243,7 @@ Web 画面（#6）は、依存が大きく違うので、そのときに pnpm �
 | パッケージマネージャ | pnpm（`packageManager` で版を固定し、Corepack で使う） | activity-weaver と同じ。依存の扱いが厳しく、宣言していない依存を読めない。`minimumReleaseAge` で公開から 7 日たっていない版を入れないようにでき、乗っ取られたパッケージを入れる危険を減らせる |
 | lint と整形 | Biome | 1 つの道具で lint と整形ができ、設定が 1 ファイルで済む。activity-weaver と同じ設定にそろえた。Markdown は、表の桁をそろえる整形で差分が大きくなるので対象から外した。ESLint と Prettier の組み合わせは、依存と設定が増える |
 | 型検査 | TypeScript（`tsc`、出力なし） | 実行は Node がするので、型検査だけに使う。`erasableSyntaxOnly` を有効にし、Node が除けない構文（`enum`・`namespace`・コンストラクタの引数のプロパティ）を使えないようにした |
-| テスト | Node の組み込み（`node --test`、`node:assert/strict`） | 依存が要らず、本番と同じ Node でそのまま `.ts` を動かせる。Vitest は使い勝手がよいが、依存と変換の層が増える。#6 で画面の部品を DOM で試す必要が出たら見直す |
+| テスト | Node の組み込み（`node --test`、`node:assert/strict`） | 依存が要らず、本番と同じ Node でそのまま `.ts` を動かせる。Vitest は使い勝手がよいが、依存と変換の層が増える。#6 の画面はサーバーで HTML を組み立てるので、DOM を使わずに文字列で試せた |
 | CI | GitHub Actions | PR と `main` への push で lint・型検査・テストを流す。使う Action はコミットの SHA で固定し、トークンの権限は読み取りだけにした |
 
 Node の型の除去には制約がある。import のパスに `.ts` を付ける（`tsconfig.json` の `allowImportingTsExtensions`）、型だけの import には `import type` を使う（`verbatimModuleSyntax`）。

@@ -1,0 +1,64 @@
+import { createServer, type Server } from "node:http";
+import { homedir } from "node:os";
+import type { Initiative } from "../config.ts";
+import { localDateHour } from "../time.ts";
+import { buildModel, firstDateNeeded, loadDaily, parseRange } from "./model.ts";
+import { renderPage } from "./page.ts";
+
+export interface ServeOptions {
+  dataDir: string;
+  timezone: string;
+  initiatives: Initiative[];
+  /** For tests. Defaults to the clock. */
+  now?: () => number;
+  home?: string;
+}
+
+/**
+ * Everything the page needs is inline, so the policy allows no script and no request to any other origin.
+ * The page has no forms posting anywhere either.
+ */
+const SECURITY_HEADERS = {
+  "content-security-policy":
+    "default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+  "x-content-type-options": "nosniff",
+  "referrer-policy": "no-referrer",
+  "cache-control": "no-store",
+};
+
+/** The daily files are read again on every request, so the page shows what the last `collect` wrote. */
+export function createWebServer(opts: ServeOptions): Server {
+  const now = opts.now ?? Date.now;
+  const home = opts.home ?? homedir();
+  return createServer((req, res) => {
+    const url = new URL(req.url ?? "/", "http://localhost");
+    if (req.method !== "GET" && req.method !== "HEAD") {
+      res.writeHead(405, { ...SECURITY_HEADERS, allow: "GET, HEAD", "content-type": "text/plain; charset=utf-8" });
+      res.end("method not allowed\n");
+      return;
+    }
+    if (url.pathname === "/healthz") {
+      res.writeHead(200, { ...SECURITY_HEADERS, "content-type": "text/plain; charset=utf-8" });
+      res.end(req.method === "HEAD" ? undefined : "ok\n");
+      return;
+    }
+    if (url.pathname !== "/") {
+      res.writeHead(404, { ...SECURITY_HEADERS, "content-type": "text/plain; charset=utf-8" });
+      res.end("not found\n");
+      return;
+    }
+    let html: string;
+    try {
+      const today = localDateHour(now(), opts.timezone).date;
+      const range = parseRange(url.searchParams.get("days"));
+      const load = loadDaily(opts.dataDir, firstDateNeeded(today, range));
+      html = renderPage(buildModel({ load, today, range, initiatives: opts.initiatives }), { home });
+    } catch (err) {
+      res.writeHead(500, { ...SECURITY_HEADERS, "content-type": "text/plain; charset=utf-8" });
+      res.end(`kanten: ${(err as Error).message}\n`);
+      return;
+    }
+    res.writeHead(200, { ...SECURITY_HEADERS, "content-type": "text/html; charset=utf-8" });
+    res.end(req.method === "HEAD" ? undefined : html);
+  });
+}

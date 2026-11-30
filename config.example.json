@@ -9,6 +9,11 @@
     "useDefaultInjectedPrompts": true,
     "countSdkPrompts": false
   },
+  "initiatives": [
+    { "date": "2026-11-20", "name": "Allowed routine commands without asking" },
+    { "date": "2026-12-04", "name": "Wrote the done condition into every request" }
+  ],
+  "web": { "host": "127.0.0.1", "port": 8787 },
   "classify": {
     "categories": {
       "ack": { "only": ["sure thing"] },
