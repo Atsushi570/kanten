@@ -69,3 +69,23 @@ test("collect fails with exit code 2 on a bad config and 1 when a source fails",
   assert.equal(r.status, 1);
   assert.match(r.stderr, /log directory not found/);
 });
+
+test("collect exits with 1 and names the source when an enabled optional source fails", () => {
+  const root = mkdtempSync(join(tmpdir(), "kanten-cli-"));
+  const config = join(root, "config.json");
+  writeFileSync(
+    config,
+    JSON.stringify({
+      timezone: "UTC",
+      dataDir: join(root, "data"),
+      pricing: { fetch: false },
+      claudeCode: { projectsDirs: [fileURLToPath(new URL("./fixtures/claude-code", import.meta.url))] },
+      orca: { enabled: true, command: join(root, "no-such-orca") },
+    }),
+  );
+  const r = kanten("collect", "--config", config);
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /kanten: error: orca: /);
+  // The Claude Code logs are still turned into daily files.
+  assert.deepEqual(readdirSync(join(root, "data", "daily")).sort(), ["2026-11-13.json", "2026-11-14.json"]);
+});

@@ -13,7 +13,8 @@ export interface DailyOutcomes {
   orca?: { itemsCompleted?: number; automationRuns?: { completed?: number } | null } | null;
 }
 
-export type DailyFile = Daily & { outcomes?: DailyOutcomes };
+/** The screen reads only the parts of `outcomes` above, and does not need the per-source breakdown. */
+export type DailyFile = Omit<Daily, "outcomes" | "sources"> & { sources?: Daily["sources"]; outcomes?: DailyOutcomes };
 
 export interface LoadResult {
   days: Map<string, DailyFile>;

@@ -14,6 +14,7 @@ import { createWebServer } from "../src/web/server.ts";
 
 function metrics(over: Partial<Metrics> = {}): Metrics {
   return {
+    sessions: 0,
     interventions: 0,
     interrupts: 0,
     injectedPrompts: 0,

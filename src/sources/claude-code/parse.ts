@@ -195,7 +195,7 @@ function kindOf(text: string): MessageKind {
   return "message";
 }
 
-function compileRule(rule: PromptRule): (text: string) => boolean {
+export function compileRule(rule: PromptRule): (text: string) => boolean {
   if (typeof rule === "string") return (text) => text.startsWith(rule);
   const re = new RegExp(rule.regex);
   return (text) => re.test(text);

@@ -22,5 +22,8 @@
     "workTypes": {
       "docs": { "projects": ["~/work/handbook"] }
     }
-  }
+  },
+  "codex": { "enabled": true },
+  "github": { "enabled": true, "excludeRepos": ["example-org/private-notes"], "lookbackDays": 30 },
+  "orca": { "enabled": false, "completedStatuses": ["completed"] }
 }
