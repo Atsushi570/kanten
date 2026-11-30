@@ -379,7 +379,11 @@ test("changing the initiatives or the server settings does not read the logs aga
   await collect(config);
   const warnings: string[] = [];
   const result = await collect(
-    { ...config, initiatives: [{ date: "2026-11-13", name: "made up" }], web: { host: "0.0.0.0", port: 9000 } },
+    {
+      ...config,
+      initiatives: [{ date: "2026-11-13", name: "made up" }],
+      web: { host: "0.0.0.0", port: 9000, lateNightHours: { from: 0, to: 6 }, lowDayInterventions: 1 },
+    },
     { warn: (m) => warnings.push(m) },
   );
   assert.equal(result.rebuilt, false);

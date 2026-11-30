@@ -104,6 +104,7 @@ async function runServe(args: string[]): Promise<number> {
     dataDir: config.dataDir,
     timezone: config.timezone,
     initiatives: config.initiatives,
+    kpi: { lateNightHours: config.web.lateNightHours, lowDayInterventions: config.web.lowDayInterventions },
   });
   return await new Promise<number>((resolve) => {
     server.once("error", (err) => {

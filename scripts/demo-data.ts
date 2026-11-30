@@ -72,6 +72,7 @@ function pick(weights: [string, number][]): string {
 
 function emptyMetrics(): Metrics {
   return {
+    sessions: 0,
     interventions: 0,
     interrupts: 0,
     injectedPrompts: 0,
@@ -88,7 +89,9 @@ function emptyMetrics(): Metrics {
   };
 }
 
-const HOURS = [9, 10, 10, 11, 11, 13, 14, 14, 15, 15, 16, 17, 20, 21, 22];
+const HOURS = [9, 10, 10, 11, 11, 13, 14, 14, 15, 15, 16, 17, 20, 21];
+/** Late hours, used less after each initiative. */
+const LATE_HOURS = [22, 23, 23, 0, 1, 2];
 
 mkdirSync(join(dir, "daily"), { recursive: true });
 for (let date = start; date <= end; date = addDays(date, 1)) {
@@ -104,7 +107,10 @@ for (let date = start; date <= end; date = addDays(date, 1)) {
       Math.min(PROJECTS.length - 1, Math.floor(rand() ** 1.6 * PROJECTS.length))
     ] as [string, string];
     const category = pick(CATEGORY_WEIGHTS(phase));
-    const hour = HOURS[int(0, HOURS.length - 1)] as number;
+    const late = rand() < 0.16 - 0.05 * phase;
+    const hours = late ? LATE_HOURS : HOURS;
+    const hour = hours[int(0, hours.length - 1)] as number;
+    const turns = int(1, 5) + phase * 2;
     const waitMs = Math.round((30 + rand() ** 2 * (1800 - phase * 400)) * 1000);
     projects[project] ??= emptyMetrics();
     const m = projects[project];
@@ -116,6 +122,8 @@ for (let date = start; date <= end; date = addDays(date, 1)) {
       w.interventions++;
       w.byCategory[category] = (w.byCategory[category] ?? 0) + 1;
       t.byHour[hour] = (t.byHour[hour] ?? 0) + 1;
+      t.agentTurns.count += turns;
+      t.agentTurns.durationMs += turns * int(20_000, 120_000);
     }
     for (const key of ["", project]) {
       const list = waits.get(key) ?? [];

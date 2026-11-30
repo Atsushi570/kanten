@@ -27,8 +27,8 @@ export interface Config {
   classify: ClassifyConfig;
   /** Changes tried to cut interventions. The screen draws a line on each date. */
   initiatives: Initiative[];
-  /** Where `kanten serve` listens. Loopback by default; publishing to a LAN is left to a reverse proxy. */
-  web: { host: string; port: number };
+  /** Where `kanten serve` listens, and how the screen reads the data. */
+  web: WebConfig;
   /** Optional sources. Each one runs only when enabled. */
   codex: {
     enabled: boolean;
@@ -53,6 +53,16 @@ export interface Config {
   };
 }
 
+export interface WebConfig {
+  /** Loopback by default; publishing to a LAN is left to a reverse proxy. */
+  host: string;
+  port: number;
+  /** Local hours counted as late night: from `from` o'clock up to, not including, `to` o'clock. May wrap past midnight. */
+  lateNightHours: { from: number; to: number };
+  /** Days with fewer interventions than this are drawn faded in the ratio charts. */
+  lowDayInterventions: number;
+}
+
 export interface Initiative {
   /** Local date (YYYY-MM-DD) the change started. */
   date: string;
@@ -61,6 +71,8 @@ export interface Initiative {
 
 export const DEFAULT_WEB_HOST = "127.0.0.1";
 export const DEFAULT_WEB_PORT = 8787;
+export const DEFAULT_LATE_NIGHT_HOURS = { from: 22, to: 3 };
+export const DEFAULT_LOW_DAY_INTERVENTIONS = 5;
 
 export class ConfigError extends Error {}
 
@@ -200,12 +212,28 @@ export function parseConfig(raw: unknown, env: NodeJS.ProcessEnv = process.env, 
   }
 
   const web = asObject(top.web ?? {}, `${where}: web`);
-  checkKeys(web, `${where}: web`, ["host", "port"]);
+  checkKeys(web, `${where}: web`, ["host", "port", "lateNightHours", "lowDayInterventions"]);
   const host = optString(web.host, `${where}: web.host`) ?? DEFAULT_WEB_HOST;
   if (host === "") throw new ConfigError(`${where}: web.host: must not be empty`);
   const port = web.port ?? DEFAULT_WEB_PORT;
   if (typeof port !== "number" || !Number.isInteger(port) || port < 0 || port > 65535) {
     throw new ConfigError(`${where}: web.port: must be an integer from 0 to 65535`);
+  }
+  const lateNight = asObject(web.lateNightHours ?? DEFAULT_LATE_NIGHT_HOURS, `${where}: web.lateNightHours`);
+  checkKeys(lateNight, `${where}: web.lateNightHours`, ["from", "to"]);
+  const hour = (v: unknown, key: string) => {
+    if (typeof v !== "number" || !Number.isInteger(v) || v < 0 || v > 23) {
+      throw new ConfigError(`${where}: web.lateNightHours.${key}: must be an integer from 0 to 23`);
+    }
+    return v;
+  };
+  const lateNightHours = { from: hour(lateNight.from, "from"), to: hour(lateNight.to, "to") };
+  if (lateNightHours.from === lateNightHours.to) {
+    throw new ConfigError(`${where}: web.lateNightHours: from and to must differ`);
+  }
+  const lowDayInterventions = web.lowDayInterventions ?? DEFAULT_LOW_DAY_INTERVENTIONS;
+  if (typeof lowDayInterventions !== "number" || !Number.isInteger(lowDayInterventions) || lowDayInterventions < 0) {
+    throw new ConfigError(`${where}: web.lowDayInterventions: must be a whole number`);
   }
 
   const initiatives = optArray(top.initiatives, `${where}: initiatives`).map((r, i) =>
@@ -236,7 +264,7 @@ export function parseConfig(raw: unknown, env: NodeJS.ProcessEnv = process.env, 
     },
     classify: parseClassifyConfig(top.classify ?? {}, `${where}: classify`),
     initiatives: initiatives.sort((a, b) => a.date.localeCompare(b.date)),
-    web: { host, port },
+    web: { host, port, lateNightHours, lowDayInterventions },
     codex: {
       enabled: optBool(codex.enabled, `${where}: codex.enabled`) ?? false,
       sessionsDirs:

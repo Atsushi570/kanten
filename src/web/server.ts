@@ -2,13 +2,14 @@ import { createServer, type Server } from "node:http";
 import { homedir } from "node:os";
 import type { Initiative } from "../config.ts";
 import { localDateHour } from "../time.ts";
-import { buildModel, firstDateNeeded, loadDaily, parseRange } from "./model.ts";
+import { buildModel, firstDateNeeded, type KpiOptions, loadDaily, parseRange, parseView } from "./model.ts";
 import { renderPage } from "./page.ts";
 
 export interface ServeOptions {
   dataDir: string;
   timezone: string;
   initiatives: Initiative[];
+  kpi: KpiOptions;
   /** For tests. Defaults to the clock. */
   now?: () => number;
   home?: string;
@@ -60,7 +61,8 @@ export function createWebServer(opts: ServeOptions): Server {
       const today = localDateHour(now(), opts.timezone).date;
       const range = parseRange(url.searchParams.get("days"));
       const load = loadDaily(opts.dataDir, firstDateNeeded(today, range));
-      html = renderPage(buildModel({ load, today, range, initiatives: opts.initiatives }), { home });
+      const model = buildModel({ load, today, range, initiatives: opts.initiatives, kpi: opts.kpi });
+      html = renderPage(model, { home, view: parseView(url.searchParams.get("view")) });
     } catch (err) {
       res.writeHead(500, { ...SECURITY_HEADERS, "content-type": "text/plain; charset=utf-8" });
       res.end(`kanten: ${(err as Error).message}\n`);
