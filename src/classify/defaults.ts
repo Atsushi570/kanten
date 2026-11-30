@@ -47,6 +47,9 @@ const OPERATION_COMMANDS = [
   "theme",
   "vim",
 ];
+/** The end of a clause, so that a word in a relative clause ("ログインした人") does not count. */
+const CLAUSE_END = "(?=$|[\\s、。,.!?…]|よ|ね|ので|から|けど|けれど|が|です|ぞ)";
+
 const STATUS_COMMANDS = ["context", "cost", "stats", "status", "tasks", "todos", "usage"];
 
 export const DEFAULT_CATEGORY_RULES: Record<ClassifiedCategory, CategoryRules> = {
@@ -158,10 +161,6 @@ export const DEFAULT_CATEGORY_RULES: Record<ClassifiedCategory, CategoryRules> =
   status: {
     only: [],
     contains: [
-      "どうなった",
-      "どうなってる",
-      "どうなっています",
-      "どうなりました",
       "進捗",
       "状況は",
       "状況を教えて",
@@ -188,38 +187,15 @@ export const DEFAULT_CATEGORY_RULES: Record<ClassifiedCategory, CategoryRules> =
       "still running",
       "eta?",
     ],
-    regex: [`^/(?:${STATUS_COMMANDS.join("|")})(?![\\w-])`],
+    regex: [
+      `^/(?:${STATUS_COMMANDS.join("|")})(?![\\w-])`,
+      // "どうなった？" asks for the status; "どうなったか調べて" asks for research.
+      `どうな(?:った|ってる|っている|っています|ってます|りました)(?:か|の)?${CLAUSE_END}`,
+    ],
   },
   operation: {
     only: [],
     contains: [
-      "マージした",
-      "マージしました",
-      "マージ済み",
-      "つないだ",
-      "繋いだ",
-      "つなぎました",
-      "接続した",
-      "接続しました",
-      "切り替えた",
-      "ログインした",
-      "ログインしました",
-      "流した",
-      "流しました",
-      "実行した",
-      "実行しました",
-      "再起動した",
-      "再起動しました",
-      "承認した",
-      "承認しました",
-      "デプロイした",
-      "デプロイしました",
-      "インストールした",
-      "インストールしました",
-      "設定した",
-      "設定しました",
-      "pushした",
-      "push しました",
       "i merged",
       "merged it",
       "i logged in",
@@ -235,7 +211,11 @@ export const DEFAULT_CATEGORY_RULES: Record<ClassifiedCategory, CategoryRules> =
       "i ran",
       "ran it",
     ],
-    regex: [`^/(?:${OPERATION_COMMANDS.join("|")})(?![\\w-])`],
+    regex: [
+      `^/(?:${OPERATION_COMMANDS.join("|")})(?![\\w-])`,
+      // A report that ends a clause: "マージした" and "VPN つないだよ", but not "ログインした人の一覧を作って".
+      `(?:(?:マージ|接続|ログイン|実行|再起動|承認|デプロイ|インストール|設定|プッシュ|push) ?(?:した|しました|済み|済みです)|(?:つない|繋い)だ|つなぎました|切り替え(?:た|ました)|流し(?:た|ました))${CLAUSE_END}`,
+    ],
   },
 };
 

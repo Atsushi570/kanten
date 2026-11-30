@@ -53,17 +53,24 @@ const CATEGORY_CASES: Record<string, string[]> = {
     "Any update?",
     "How's it going?",
     "What's the status?",
+    "あの件どうなったの？",
   ],
   operation: [
     "マージした",
     "VPN つないだ",
     "ログインしました",
     "playbook 流した",
+    "マージしたよ。次お願い",
+    "VPN 繋いだので見てください",
     "I merged the PR",
     "Logged in now. I ran the migration",
   ],
   request: [
     "ログイン画面のバリデーションを追加して",
+    // Words of an operation inside a request do not make it a report.
+    "ログインした人の一覧を作って",
+    "マージ済みの PR を一覧にして",
+    "設定した値が反映されない原因を直すコードを書いて",
     "Add a --json flag to the collect command",
     "B 案で進めて。理由は保守が楽だから",
     "Let's use Postgres instead of SQLite for this",
@@ -99,7 +106,11 @@ test("the kind of work comes from the workspace name first, then from the first 
 
   const cases: Record<string, string[]> = {
     incident: ["本番の API が落ちてる。復旧して", "The site is down since 10:00, please check"],
-    research: ["ログの保存先を比較して調べて", "Investigate why the build got slower"],
+    research: [
+      "ログの保存先を比較して調べて",
+      "Investigate why the build got slower",
+      "先週のデプロイがどうなったか調べて",
+    ],
     docs: ["来週の会議のスライドを作って", "Write up the README for the CLI"],
     dev: ["CSV の出力機能を実装して", "Refactor the parser into two modules"],
     discussion: ["データの持ち方について相談したい", "What do you think about splitting the package?"],
