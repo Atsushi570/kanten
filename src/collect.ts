@@ -81,12 +81,11 @@ export async function collect(config: Config, opts: CollectOptions = {}): Promis
     classifier: opts.classifier ?? unclassified,
     keep: (e) => !isExcluded(e.project) && (since === null || localDateHour(e.ts, tz).date >= since),
   });
-  for (const w of read.warnings) warn(w);
   if (read.malformedLines > 0) warn(`skipped ${read.malformedLines} lines that were not valid JSON`);
 
   appendEvents(dataDir, read.events);
 
-  const days = [...new Set(read.events.map((e) => localDateHour(e.ts, tz).date))].sort();
+  const days = affectedDays(dataDir, read.events, tz);
   if (days.length > 0) {
     const pricing = await loadPricing({
       fetch: config.pricing.fetch,
@@ -133,6 +132,29 @@ export async function collect(config: Config, opts: CollectOptions = {}): Promis
     malformedLines: read.malformedLines,
     errors: read.errors.map((e) => `claude-code: ${e}`),
   };
+}
+
+/**
+ * The local days whose daily data the new events change: their own days, and the days of earlier
+ * responses with the same message id. Those can be a subagent's copy of a response whose parent row
+ * arrives only now, on the other side of midnight; the copy's day has to drop it.
+ */
+function affectedDays(dataDir: string, events: KantenEvent[], tz: string): string[] {
+  const days = new Set(events.map((e) => localDateHour(e.ts, tz).date));
+  const messageIds = new Set<string>();
+  const utcDays = new Set<string>();
+  for (const e of events) {
+    if (e.type !== "response") continue;
+    messageIds.add(e.messageId);
+    const utc = new Date(e.ts).toISOString().slice(0, 10);
+    for (const d of [addDays(utc, -1), utc, addDays(utc, 1)]) utcDays.add(d);
+  }
+  for (const d of utcDays) {
+    for (const e of readEvents(dataDir, d)) {
+      if (e.type === "response" && messageIds.has(e.messageId)) days.add(localDateHour(e.ts, tz).date);
+    }
+  }
+  return [...days].sort();
 }
 
 function fingerprintOf(config: Config, classifier: string): string {

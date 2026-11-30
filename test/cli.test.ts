@@ -67,5 +67,5 @@ test("collect fails with exit code 2 on a bad config and 1 when a source fails",
   );
   const r = kanten("collect", "--config", noLogs);
   assert.equal(r.status, 1);
-  assert.match(r.stderr, /no Claude Code log directory found/);
+  assert.match(r.stderr, /log directory not found/);
 });

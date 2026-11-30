@@ -18,7 +18,6 @@ export interface ReadResult {
   malformedLines: number;
   /** Files or directories that could not be read. Any entry makes the run fail. */
   errors: string[];
-  warnings: string[];
 }
 
 export interface ReadOptions extends ParseOptions {
@@ -43,23 +42,18 @@ export async function readClaudeCode(opts: ReadOptions): Promise<ReadResult> {
     filesRead: 0,
     malformedLines: 0,
     errors: [],
-    warnings: [],
   };
   const found: { dir: string; file: string }[] = [];
-  let dirsFound = 0;
+  // A missing directory fails the run: its logs would otherwise be left out without anyone noticing.
+  // The other directories are still read.
   for (const dir of opts.projectsDirs) {
     try {
       if (!statSync(dir).isDirectory()) throw new Error("not a directory");
-      dirsFound++;
       for (const file of walk(dir)) found.push({ dir, file });
     } catch (err) {
       const code = (err as NodeJS.ErrnoException).code;
-      if (code === "ENOENT") result.warnings.push(`log directory not found: ${dir}`);
-      else result.errors.push(`${dir}: ${(err as Error).message}`);
+      result.errors.push(code === "ENOENT" ? `log directory not found: ${dir}` : `${dir}: ${(err as Error).message}`);
     }
-  }
-  if (dirsFound === 0 && result.errors.length === 0) {
-    result.errors.push(`no Claude Code log directory found (looked in ${opts.projectsDirs.join(", ")})`);
   }
 
   for (const { dir, file } of found.sort((a, b) => a.file.localeCompare(b.file))) {

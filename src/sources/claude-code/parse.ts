@@ -110,6 +110,8 @@ export class RowParser {
       case "skip":
         return null;
       case "interrupt":
+        // The next message answers the interruption, not a finished reply.
+        this.state.lastEndTurn = null;
         return { ...base, type: "interrupt" as const };
       case "injected":
         this.state.lastEndTurn = null;

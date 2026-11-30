@@ -200,10 +200,85 @@ test("injected-prompt rules from the config are applied on top of the defaults",
   assert.equal(daily(config, "2026-11-14").totals.interventions, 0);
 });
 
-test("a log directory that cannot be found makes the run fail", async () => {
-  const { config } = setup();
-  const missing = { ...config, claudeCode: { ...config.claudeCode, projectsDirs: [join(config.dataDir, "nope")] } };
-  const result = await collect(missing);
+test("a log directory that cannot be found makes the run fail; the others are still read", async () => {
+  const { logs, config } = setup();
+  const nope = join(config.dataDir, "nope");
+  const partly = { ...config, claudeCode: { ...config.claudeCode, projectsDirs: [logs, nope] } };
+  const result = await collect(partly);
   assert.equal(result.ok, false);
-  assert.match(result.errors.join("\n"), /no Claude Code log directory found/);
+  assert.deepEqual(result.errors, [`claude-code: log directory not found: ${nope}`]);
+  assert.deepEqual(result.days, ["2026-11-13", "2026-11-14"]);
+});
+
+test("a message right after an interruption has no wait, even if a reply finished before it", async () => {
+  const { logs, config } = setup({ timezone: "UTC" });
+  const row = (r: Record<string, unknown>) => JSON.stringify({ sessionId: "sess-i", cwd: "/work/gamma", ...r });
+  writeFileSync(
+    join(logs, "-work-beta/interrupt.jsonl"),
+    `${[
+      row({
+        type: "assistant",
+        uuid: "i1",
+        timestamp: "2026-11-20T10:00:00.000Z",
+        requestId: "req_i1",
+        message: { id: "msg_i1", model: "claude-sonnet-4-5", stop_reason: "end_turn", usage: { input_tokens: 1 } },
+      }),
+      row({
+        type: "user",
+        uuid: "i2",
+        timestamp: "2026-11-20T10:00:30.000Z",
+        message: { role: "user", content: [{ type: "text", text: "[Request interrupted by user]" }] },
+      }),
+      row({
+        type: "user",
+        uuid: "i3",
+        timestamp: "2026-11-20T10:01:00.000Z",
+        origin: { kind: "human" },
+        promptSource: "typed",
+        message: { role: "user", content: "Try again" },
+      }),
+    ].join("\n")}\n`,
+  );
+  await collect(config);
+  const t = daily(config, "2026-11-20").totals;
+  assert.equal(t.interrupts, 1);
+  assert.deepEqual(t.wait, { count: 0, medianMs: null, p90Ms: null, away: 0, noPriorReply: 1 });
+});
+
+test("a parent response read after its subagent copy, across midnight, is counted once", async () => {
+  const response = (uuid: string, ts: string, requestId: string, sidechain: boolean) =>
+    JSON.stringify({
+      type: "assistant",
+      uuid,
+      sessionId: "sess-m",
+      cwd: "/work/gamma",
+      timestamp: ts,
+      isSidechain: sidechain,
+      requestId,
+      message: { id: "msg_m", model: "claude-sonnet-4-5", stop_reason: "end_turn", usage: { input_tokens: 10 } },
+    });
+  const copy = `${response("m1", "2026-11-20T23:59:59.000Z", "req_copy", true)}\n`;
+  const parent = `${response("m2", "2026-11-21T00:00:01.000Z", "req_parent", false)}\n`;
+  const responsesOn = (config: Config) =>
+    readdirSync(join(config.dataDir, "daily"))
+      .map((f) => [f, (JSON.parse(readFileSync(join(config.dataDir, "daily", f), "utf8")) as Daily).totals])
+      .filter(([f]) => String(f) >= "2026-11-20")
+      .map(([f, t]) => [f, (t as Daily["totals"]).apiResponses]);
+
+  const inc = setup({ timezone: "UTC" });
+  const file = join(inc.logs, "-work-beta/midnight.jsonl");
+  writeFileSync(file, copy);
+  await collect(inc.config);
+  appendFileSync(file, parent);
+  await collect(inc.config);
+
+  const once = setup({ timezone: "UTC" });
+  writeFileSync(join(once.logs, "-work-beta/midnight.jsonl"), copy + parent);
+  await collect(once.config);
+
+  assert.deepEqual(responsesOn(inc.config), [
+    ["2026-11-20.json", 0],
+    ["2026-11-21.json", 1],
+  ]);
+  assert.deepEqual(dailyFiles(inc.config), dailyFiles(once.config));
 });
