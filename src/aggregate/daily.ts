@@ -1,4 +1,4 @@
-import type { KantenEvent, ResponseEvent, Usage } from "../events.ts";
+import type { KantenEvent, OutcomeEvent, ResponseEvent, Usage } from "../events.ts";
 import { costOf, type Pricing, type PricingSource } from "../pricing/index.ts";
 import { localDateHour } from "../time.ts";
 
@@ -9,6 +9,8 @@ export interface Tokens extends Usage {
 }
 
 export interface Metrics {
+  /** Sessions with at least one event on the day. */
+  sessions: number;
   /** Messages people wrote. Prompts written by tools and excluded projects are not in it. */
   interventions: number;
   /** Times a person stopped the agent mid-work. Not part of `interventions`. */
@@ -54,18 +56,47 @@ export interface Daily {
   totals: Metrics;
   /** Keyed by working directory. */
   projects: Record<string, Metrics>;
+  /** Keyed by the log the events came from: "claude-code", "codex". */
+  sources: Record<string, Metrics>;
   models: Record<string, ModelMetrics>;
+  /** Only for the optional outcome sources that are enabled. */
+  outcomes?: Outcomes;
 }
+
+export interface Outcomes {
+  github?: {
+    mergedPrs: number;
+    /** Merged by a person, without auto-merge or a merge queue. */
+    manualMerges: number;
+    /** From the checks passing to the merge, for the pull requests where that could be found. */
+    checkToMerge: { count: number; medianMs: number | null; p90Ms: number | null };
+  };
+  orca?: {
+    /** The last snapshot taken on the day, or null if kanten did not run that day. */
+    items: { total: number; byStatus: Record<string, number> } | null;
+    itemsCompleted: number;
+    automationRuns: { total: number; completed: number; byStatus: Record<string, number> };
+  };
+}
+
+export type OutcomeSource = keyof Outcomes;
 
 export interface AggregateOptions {
   timezone: string;
   awayThresholdMinutes: number;
   pricing: Pricing;
   isExcluded: (project: string) => boolean;
+  /** Outcome sources that are enabled. Their section is written even on a day with nothing in it. */
+  outcomeSources?: OutcomeSource[];
 }
 
 /** Build the daily data for `date` from events of that day and around it. Duplicates are dropped here. */
-export function aggregateDay(date: string, events: KantenEvent[], opts: AggregateOptions): Daily {
+export function aggregateDay(
+  date: string,
+  events: KantenEvent[],
+  opts: AggregateOptions,
+  outcomeEvents: OutcomeEvent[] = [],
+): Daily {
   const ofDay = dedupe(events).filter(
     (e) => !opts.isExcluded(e.project) && localDateHour(e.ts, opts.timezone).date === date,
   );
@@ -73,18 +104,21 @@ export function aggregateDay(date: string, events: KantenEvent[], opts: Aggregat
 
   const totals = new Builder();
   const projects = new Map<string, Builder>();
+  const sources = new Map<string, Builder>();
   const models = new Map<string, ModelMetrics>();
-  const builderFor = (project: string) => {
-    let b = projects.get(project);
+  const builderFor = (map: Map<string, Builder>, key: string) => {
+    let b = map.get(key);
     if (!b) {
       b = new Builder();
-      projects.set(project, b);
+      map.set(key, b);
     }
     return b;
   };
 
   for (const e of ofDay) {
-    const targets = [totals, builderFor(e.project)];
+    const source = e.source ?? "claude-code";
+    const targets = [totals, builderFor(projects, e.project), builderFor(sources, source)];
+    for (const b of targets) b.sessions.add(`${source}:${e.sessionId}`);
     switch (e.type) {
       case "intervention": {
         const hour = localDateHour(e.ts, opts.timezone).hour;
@@ -119,17 +153,65 @@ export function aggregateDay(date: string, events: KantenEvent[], opts: Aggregat
     }
   }
 
-  return {
+  const finishAll = (map: Map<string, Builder>) =>
+    Object.fromEntries([...map].sort(([a], [b]) => a.localeCompare(b)).map(([k, b]) => [k, b.finish()]));
+  const daily: Daily = {
     schemaVersion: DAILY_SCHEMA_VERSION,
     date,
     timezone: opts.timezone,
     pricingSource: opts.pricing.source,
     totals: totals.finish(),
-    projects: Object.fromEntries([...projects].sort(([a], [b]) => a.localeCompare(b)).map(([k, b]) => [k, b.finish()])),
+    projects: finishAll(projects),
+    sources: finishAll(sources),
     models: Object.fromEntries(
       [...models].sort(([a], [b]) => a.localeCompare(b)).map(([k, m]) => [k, { ...m, costUsd: round(m.costUsd) }]),
     ),
   };
+  const enabled = opts.outcomeSources ?? [];
+  if (enabled.length > 0) {
+    const ofDayOutcomes = latestById(outcomeEvents).filter((e) => localDateHour(e.ts, opts.timezone).date === date);
+    daily.outcomes = aggregateOutcomes(ofDayOutcomes, enabled);
+  }
+  return daily;
+}
+
+/** A later line for the same id replaces an earlier one: an automation run's status, or a merge read again. */
+function latestById(events: OutcomeEvent[]): OutcomeEvent[] {
+  const byId = new Map<string, OutcomeEvent>();
+  for (const e of events) byId.set(e.type === "automation-run" ? `run:${e.runId}` : e.id, e);
+  return [...byId.values()];
+}
+
+function aggregateOutcomes(events: OutcomeEvent[], enabled: OutcomeSource[]): Outcomes {
+  const out: Outcomes = {};
+  if (enabled.includes("github")) {
+    const merges = events.filter((e) => e.type === "merge");
+    const waits = merges.flatMap((e) => (e.checkToMergeMs === null ? [] : [e.checkToMergeMs])).sort((a, b) => a - b);
+    out.github = {
+      mergedPrs: merges.length,
+      manualMerges: merges.filter((e) => e.manual).length,
+      checkToMerge: { count: waits.length, medianMs: percentile(waits, 0.5), p90Ms: percentile(waits, 0.9) },
+    };
+  }
+  if (enabled.includes("orca")) {
+    const snapshot = events
+      .filter((e) => e.type === "items-snapshot")
+      .sort((a, b) => a.ts.localeCompare(b.ts))
+      .at(-1);
+    const runs = events.filter((e) => e.type === "automation-run");
+    const byStatus: Record<string, number> = {};
+    for (const r of runs) byStatus[r.status] = (byStatus[r.status] ?? 0) + 1;
+    out.orca = {
+      items: snapshot ? { total: snapshot.total, byStatus: snapshot.byStatus } : null,
+      itemsCompleted: events.filter((e) => e.type === "item-completed").length,
+      automationRuns: {
+        total: runs.length,
+        completed: byStatus.completed ?? 0,
+        byStatus: Object.fromEntries(Object.entries(byStatus).sort(([a], [b]) => a.localeCompare(b))),
+      },
+    };
+  }
+  return out;
 }
 
 /**
@@ -153,7 +235,9 @@ function isSidechainResponse(e: KantenEvent): boolean {
 }
 
 class Builder {
+  sessions = new Set<string>();
   m: Metrics = {
+    sessions: 0,
     interventions: 0,
     interrupts: 0,
     injectedPrompts: 0,
@@ -186,6 +270,7 @@ class Builder {
   }
 
   finish(): Metrics {
+    this.m.sessions = this.sessions.size;
     const w = [...this.waits].sort((a, b) => a - b);
     this.m.wait.count = w.length;
     this.m.wait.medianMs = percentile(w, 0.5);

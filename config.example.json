@@ -8,5 +8,8 @@
     "injectedPrompts": ["Daily check from my-scheduler:", { "regex": "^\\[bot-[a-z]+\\]" }],
     "useDefaultInjectedPrompts": true,
     "countSdkPrompts": false
-  }
+  },
+  "codex": { "enabled": true },
+  "github": { "enabled": true, "excludeRepos": ["example-org/private-notes"], "lookbackDays": 30 },
+  "orca": { "enabled": false, "completedStatuses": ["completed"] }
 }

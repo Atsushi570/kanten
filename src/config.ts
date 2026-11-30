@@ -22,6 +22,28 @@ export interface Config {
     ignoredPrefixes: string[];
     countSdkPrompts: boolean;
   };
+  /** Optional sources. Each one runs only when enabled. */
+  codex: {
+    enabled: boolean;
+    sessionsDirs: string[];
+    injectedPrompts: PromptRule[];
+    useDefaultInjectedPrompts: boolean;
+  };
+  github: {
+    enabled: boolean;
+    command: string;
+    /** owner/name. Empty means every repository. */
+    repos: string[];
+    excludeRepos: string[];
+    /** How far back the first run looks when `since` is not set. */
+    lookbackDays: number;
+  };
+  orca: {
+    enabled: boolean;
+    command: string;
+    /** Workspace statuses that mean the work is done. */
+    completedStatuses: string[];
+  };
 }
 
 export class ConfigError extends Error {}
@@ -59,7 +81,14 @@ function defaultProjectsDirs(env: NodeJS.ProcessEnv): string[] {
   return existing.length > 0 ? existing : dirs;
 }
 
-export function expandHome(p: string): string {
+export /** `$CODEX_HOME/sessions`, and `archived_sessions` beside it when that exists. */
+function defaultCodexDirs(env: NodeJS.ProcessEnv): string[] {
+  const home = env.CODEX_HOME ? expandHome(env.CODEX_HOME) : join(homedir(), ".codex");
+  const archived = join(home, "archived_sessions");
+  return [join(home, "sessions"), ...(existsSync(archived) ? [archived] : [])];
+}
+
+function expandHome(p: string): string {
   if (p === "~") return homedir();
   if (p.startsWith("~/")) return join(homedir(), p.slice(2));
   return p;
@@ -102,6 +131,9 @@ export function parseConfig(raw: unknown, env: NodeJS.ProcessEnv = process.env, 
     "awayThresholdMinutes",
     "pricing",
     "claudeCode",
+    "codex",
+    "github",
+    "orca",
   ]);
   const pricing = asObject(top.pricing ?? {}, `${where}: pricing`);
   checkKeys(pricing, `${where}: pricing`, ["fetch"]);
@@ -113,6 +145,25 @@ export function parseConfig(raw: unknown, env: NodeJS.ProcessEnv = process.env, 
     "ignoredPrefixes",
     "countSdkPrompts",
   ]);
+
+  const codex = asObject(top.codex ?? {}, `${where}: codex`);
+  checkKeys(codex, `${where}: codex`, ["enabled", "sessionsDirs", "injectedPrompts", "useDefaultInjectedPrompts"]);
+  const github = asObject(top.github ?? {}, `${where}: github`);
+  checkKeys(github, `${where}: github`, ["enabled", "command", "repos", "excludeRepos", "lookbackDays"]);
+  const orca = asObject(top.orca ?? {}, `${where}: orca`);
+  checkKeys(orca, `${where}: orca`, ["enabled", "command", "completedStatuses"]);
+
+  const lookbackDays = github.lookbackDays ?? 30;
+  if (typeof lookbackDays !== "number" || !Number.isInteger(lookbackDays) || lookbackDays < 1) {
+    throw new ConfigError(`${where}: github.lookbackDays: must be a positive whole number`);
+  }
+  const repoList = (key: "repos" | "excludeRepos") =>
+    optStrings(github[key], `${where}: github.${key}`).map((r, i) => {
+      if (!/^[\w.-]+\/[\w.-]+$/.test(r)) {
+        throw new ConfigError(`${where}: github.${key}[${i}]: expected owner/name, got ${JSON.stringify(r)}`);
+      }
+      return r;
+    });
 
   const timezone = optString(top.timezone, `${where}: timezone`) ?? systemTimezone();
   try {
@@ -150,6 +201,30 @@ export function parseConfig(raw: unknown, env: NodeJS.ProcessEnv = process.env, 
         optBool(cc.useDefaultInjectedPrompts, `${where}: claudeCode.useDefaultInjectedPrompts`) ?? true,
       ignoredPrefixes: optStrings(cc.ignoredPrefixes, `${where}: claudeCode.ignoredPrefixes`),
       countSdkPrompts: optBool(cc.countSdkPrompts, `${where}: claudeCode.countSdkPrompts`) ?? false,
+    },
+    codex: {
+      enabled: optBool(codex.enabled, `${where}: codex.enabled`) ?? false,
+      sessionsDirs:
+        codex.sessionsDirs === undefined
+          ? defaultCodexDirs(env)
+          : optStrings(codex.sessionsDirs, `${where}: codex.sessionsDirs`).map(expandHome),
+      injectedPrompts: optArray(codex.injectedPrompts, `${where}: codex.injectedPrompts`).map((r, i) =>
+        parseRule(r, `${where}: codex.injectedPrompts[${i}]`),
+      ),
+      useDefaultInjectedPrompts:
+        optBool(codex.useDefaultInjectedPrompts, `${where}: codex.useDefaultInjectedPrompts`) ?? true,
+    },
+    github: {
+      enabled: optBool(github.enabled, `${where}: github.enabled`) ?? false,
+      command: optString(github.command, `${where}: github.command`) ?? "gh",
+      repos: repoList("repos"),
+      excludeRepos: repoList("excludeRepos"),
+      lookbackDays,
+    },
+    orca: {
+      enabled: optBool(orca.enabled, `${where}: orca.enabled`) ?? false,
+      command: expandHome(optString(orca.command, `${where}: orca.command`) ?? "orca"),
+      completedStatuses: optStrings(orca.completedStatuses, `${where}: orca.completedStatuses`, ["completed"]),
     },
   };
 }
@@ -207,7 +282,8 @@ function optArray(v: unknown, where: string): unknown[] {
   return v;
 }
 
-function optStrings(v: unknown, where: string): string[] {
+function optStrings(v: unknown, where: string, fallback: string[] = []): string[] {
+  if (v === undefined) return fallback;
   return optArray(v, where).map((s, i) => {
     if (typeof s !== "string") throw new ConfigError(`${where}[${i}]: expected a string`);
     return s;

@@ -13,6 +13,17 @@ test("an empty config gets the defaults", () => {
   assert.equal(c.pricing.fetch, true);
   assert.equal(c.claudeCode.countSdkPrompts, false);
   assert.equal(c.since, null);
+  assert.equal(c.codex.enabled, false);
+  assert.equal(c.github.enabled, false);
+  assert.equal(c.orca.enabled, false);
+});
+
+test("the optional sources have defaults of their own", () => {
+  const c = parseConfig({}, { ...env, CODEX_HOME: "/codex-home" });
+  assert.deepEqual(c.codex.sessionsDirs, ["/codex-home/sessions"]);
+  assert.equal(c.codex.useDefaultInjectedPrompts, true);
+  assert.deepEqual(c.github, { enabled: false, command: "gh", repos: [], excludeRepos: [], lookbackDays: 30 });
+  assert.deepEqual(c.orca, { enabled: false, command: "orca", completedStatuses: ["completed"] });
 });
 
 test("mistakes in the config are reported, not ignored", () => {
@@ -23,6 +34,11 @@ test("mistakes in the config are reported, not ignored", () => {
   assert.throws(() => parseConfig({ awayThresholdMinutes: 0 }, env), /positive/);
   assert.throws(() => parseConfig({ claudeCode: { injectedPrompts: [{ regex: "(" }] } }, env), /invalid regex/);
   assert.throws(() => parseConfig({ pricing: { fetch: "no" } }, env), /true or false/);
+  assert.throws(() => parseConfig({ github: { enabled: true, token: "x" } }, env), /unknown key "token"/);
+  assert.throws(() => parseConfig({ github: { repos: ["just-a-name"] } }, env), /owner\/name/);
+  assert.throws(() => parseConfig({ github: { lookbackDays: 0 } }, env), /positive whole number/);
+  assert.throws(() => parseConfig({ codex: { enabled: "yes" } }, env), /true or false/);
+  assert.throws(() => parseConfig({ orca: { completedStatuses: "done" } }, env), /expected an array/);
 });
 
 test("excludeProjects matches a directory and everything below it", () => {

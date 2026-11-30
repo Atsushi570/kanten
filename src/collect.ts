@@ -1,12 +1,16 @@
 import { createHash } from "node:crypto";
 import { appendFileSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { aggregateDay } from "./aggregate/daily.ts";
+import { aggregateDay, type OutcomeSource } from "./aggregate/daily.ts";
 import { type Classifier, unclassified } from "./classify/index.ts";
 import { type Config, DEFAULT_INJECTED_PROMPTS, excludeMatcher } from "./config.ts";
-import type { KantenEvent } from "./events.ts";
+import type { KantenEvent, OutcomeEvent } from "./events.ts";
 import { loadPricing } from "./pricing/index.ts";
 import { type FileState, readClaudeCode } from "./sources/claude-code/read.ts";
+import { type CodexFileState, readCodex } from "./sources/codex/read.ts";
+import { type RunCommand, runCommand } from "./sources/command.ts";
+import { collectGithub } from "./sources/github/index.ts";
+import { collectOrca, type OrcaState } from "./sources/orca/index.ts";
 import { addDays, localDateHour } from "./time.ts";
 
 const STATE_VERSION = 1;
@@ -15,14 +19,22 @@ interface State {
   version: number;
   /** Settings that change what is read or how it is counted. A change rebuilds everything. */
   fingerprint: string;
-  sources: { "claude-code": { files: Record<string, FileState> } };
-  lastRun?: {
-    at: string;
-    sources: Record<
-      string,
-      { ok: boolean; errors: string[]; filesRead: number; newEvents: number; malformedLines: number }
-    >;
+  sources: {
+    "claude-code": { files: Record<string, FileState> };
+    codex?: { files: Record<string, CodexFileState> };
+    /** The UTC date of the last run that read GitHub without an error. */
+    github?: { fetchedThrough: string };
+    orca?: OrcaState;
   };
+  lastRun?: { at: string; sources: Record<string, SourceRun> };
+}
+
+interface SourceRun {
+  ok: boolean;
+  errors: string[];
+  newEvents: number;
+  filesRead?: number;
+  malformedLines?: number;
 }
 
 export interface CollectOptions {
@@ -32,6 +44,9 @@ export interface CollectOptions {
   classifierFingerprint?: string;
   warn?: (msg: string) => void;
   fetchImpl?: typeof fetch;
+  /** Runs `gh` and `orca`. Tests pass a fake. */
+  runCommand?: RunCommand;
+  now?: () => Date;
 }
 
 export interface CollectResult {
@@ -61,16 +76,31 @@ export async function collect(config: Config, opts: CollectOptions = {}): Promis
     if (!opts.rebuild) warn("settings changed since the last run; reading every log again");
     rmSync(join(dataDir, "events"), { recursive: true, force: true });
     rmSync(join(dataDir, "daily"), { recursive: true, force: true });
-    state = null;
+    // Outcomes are kept, and so is what GitHub and Orca were last seen to be: Orca's past cannot be read again.
+    const { github, orca } = state?.sources ?? {};
+    state = { version: STATE_VERSION, fingerprint, sources: { "claude-code": { files: {} } } };
+    if (github) state.sources.github = github;
+    if (orca) state.sources.orca = orca;
     rebuilt = true;
   }
   state ??= { version: STATE_VERSION, fingerprint, sources: { "claude-code": { files: {} } } };
+  state.fingerprint = fingerprint;
 
+  const now = opts.now?.() ?? new Date();
+  const run = opts.runCommand ?? runCommand;
   const isExcluded = excludeMatcher(config.excludeProjects);
   const tz = config.timezone;
   const since = config.since;
   const cc = config.claudeCode;
   const keepFrom = since === null ? null : addDays(since, -1);
+  // The day before `since` is kept too, so that a subagent's copy on the first day can find its parent.
+  const inRange = (ts: string) => keepFrom === null || localDateHour(ts, tz).date >= keepFrom;
+  const keep = (e: KantenEvent) => !isExcluded(e.project) && inRange(e.ts);
+  const runs: Record<string, SourceRun> = {};
+  const logEvents: KantenEvent[] = [];
+  let filesRead = 0;
+  let malformedLines = 0;
+
   const read = await readClaudeCode({
     projectsDirs: cc.projectsDirs,
     files: state.sources["claude-code"].files,
@@ -78,14 +108,86 @@ export async function collect(config: Config, opts: CollectOptions = {}): Promis
     ignoredPrefixes: cc.ignoredPrefixes,
     countSdkPrompts: cc.countSdkPrompts,
     classifier: opts.classifier ?? unclassified,
-    // The day before `since` is kept too, so that a subagent's copy on the first day can find its parent.
-    keep: (e) => !isExcluded(e.project) && (keepFrom === null || localDateHour(e.ts, tz).date >= keepFrom),
+    keep,
   });
-  if (read.malformedLines > 0) warn(`skipped ${read.malformedLines} lines that were not valid JSON`);
+  state.sources["claude-code"].files = read.files;
+  runs["claude-code"] = {
+    ok: read.errors.length === 0,
+    errors: read.errors,
+    filesRead: read.filesRead,
+    newEvents: read.events.length,
+    malformedLines: read.malformedLines,
+  };
+  logEvents.push(...read.events);
+  filesRead += read.filesRead;
+  malformedLines += read.malformedLines;
 
-  appendEvents(dataDir, read.events);
+  if (config.codex.enabled) {
+    const cx = config.codex;
+    const codex = await readCodex({
+      sessionsDirs: cx.sessionsDirs,
+      files: state.sources.codex?.files ?? {},
+      injectedPrompts: [...(cx.useDefaultInjectedPrompts ? DEFAULT_INJECTED_PROMPTS : []), ...cx.injectedPrompts],
+      keep,
+    });
+    state.sources.codex = { files: codex.files };
+    runs.codex = {
+      ok: codex.errors.length === 0,
+      errors: codex.errors,
+      filesRead: codex.filesRead,
+      newEvents: codex.events.length,
+      malformedLines: codex.malformedLines,
+    };
+    logEvents.push(...codex.events);
+    filesRead += codex.filesRead;
+    malformedLines += codex.malformedLines;
+  }
+  if (malformedLines > 0) warn(`skipped ${malformedLines} lines that were not valid JSON`);
+  appendEvents(dataDir, logEvents);
 
-  const days = affectedDays(dataDir, read.events, tz).filter((d) => since === null || d >= since);
+  const outcomes: OutcomeEvent[] = [];
+  const outcomeSources: OutcomeSource[] = [];
+  if (config.github.enabled) {
+    outcomeSources.push("github");
+    const today = now.toISOString().slice(0, 10);
+    const last = state.sources.github?.fetchedThrough;
+    // Two days back from the last run, for merges that GitHub's search shows late.
+    const from = last ? addDays(last, -2) : (keepFrom ?? addDays(today, -config.github.lookbackDays));
+    const errors: string[] = [];
+    let events: OutcomeEvent[] = [];
+    try {
+      const gh = await collectGithub({ run, ...config.github, from });
+      events = gh.events.filter((e) => inRange(e.ts));
+      errors.push(...gh.errors);
+    } catch (err) {
+      errors.push((err as Error).message);
+    }
+    if (errors.length === 0) state.sources.github = { fetchedThrough: today };
+    runs.github = { ok: errors.length === 0, errors, newEvents: events.length };
+    outcomes.push(...events);
+  }
+  if (config.orca.enabled) {
+    outcomeSources.push("orca");
+    const orca = await collectOrca({
+      run,
+      command: config.orca.command,
+      completedStatuses: config.orca.completedStatuses,
+      isExcluded,
+      previous: state.sources.orca ?? null,
+      now,
+    });
+    state.sources.orca = orca.state;
+    const events = orca.events.filter((e) => inRange(e.ts));
+    runs.orca = { ok: orca.errors.length === 0, errors: orca.errors, newEvents: events.length };
+    outcomes.push(...events);
+  }
+  const newOutcomes = appendOutcomes(dataDir, outcomes);
+
+  const days = [
+    ...new Set([...affectedDays(dataDir, logEvents, tz), ...newOutcomes.map((e) => localDateHour(e.ts, tz).date)]),
+  ]
+    .sort()
+    .filter((d) => since === null || d >= since);
   if (days.length > 0) {
     const pricing = await loadPricing({
       fetch: config.pricing.fetch,
@@ -95,42 +197,30 @@ export async function collect(config: Config, opts: CollectOptions = {}): Promis
     });
     mkdirSync(join(dataDir, "daily"), { recursive: true });
     for (const day of days) {
-      const events = [addDays(day, -1), day, addDays(day, 1)].flatMap((d) => readEvents(dataDir, d));
-      const daily = aggregateDay(day, events, {
-        timezone: tz,
-        awayThresholdMinutes: config.awayThresholdMinutes,
-        pricing,
-        isExcluded,
-      });
+      const around = [addDays(day, -1), day, addDays(day, 1)];
+      const daily = aggregateDay(
+        day,
+        around.flatMap((d) => readJsonl<KantenEvent>(eventsFile(dataDir, d))),
+        { timezone: tz, awayThresholdMinutes: config.awayThresholdMinutes, pricing, isExcluded, outcomeSources },
+        around.flatMap((d) => readJsonl<OutcomeEvent>(outcomesFile(dataDir, d))),
+      );
       writeAtomic(join(dataDir, "daily", `${day}.json`), `${JSON.stringify(daily, null, 2)}\n`);
     }
   }
 
-  const ok = read.errors.length === 0;
-  state.sources["claude-code"].files = read.files;
-  state.lastRun = {
-    at: new Date().toISOString(),
-    sources: {
-      "claude-code": {
-        ok,
-        errors: read.errors,
-        filesRead: read.filesRead,
-        newEvents: read.events.length,
-        malformedLines: read.malformedLines,
-      },
-    },
-  };
+  const ok = Object.values(runs).every((r) => r.ok);
+  state.lastRun = { at: now.toISOString(), sources: runs };
   mkdirSync(dataDir, { recursive: true });
   writeAtomic(statePath, `${JSON.stringify(state, null, 2)}\n`);
 
   return {
     ok,
     rebuilt,
-    filesRead: read.filesRead,
-    newEvents: read.events.length,
+    filesRead,
+    newEvents: logEvents.length + newOutcomes.length,
     days,
-    malformedLines: read.malformedLines,
-    errors: read.errors.map((e) => `claude-code: ${e}`),
+    malformedLines,
+    errors: Object.entries(runs).flatMap(([name, r]) => r.errors.map((e) => `${name}: ${e}`)),
   };
 }
 
@@ -150,7 +240,7 @@ function affectedDays(dataDir: string, events: KantenEvent[], tz: string): strin
     for (const d of [addDays(utc, -1), utc, addDays(utc, 1)]) utcDays.add(d);
   }
   for (const d of utcDays) {
-    for (const e of readEvents(dataDir, d)) {
+    for (const e of readJsonl<KantenEvent>(eventsFile(dataDir, d))) {
       if (e.type === "response" && messageIds.has(e.messageId)) days.add(localDateHour(e.ts, tz).date);
     }
   }
@@ -158,7 +248,8 @@ function affectedDays(dataDir: string, events: KantenEvent[], tz: string): strin
 }
 
 function fingerprintOf(config: Config, classifier: string): string {
-  const { pricing: _pricing, dataDir: _dataDir, ...rest } = config;
+  // GitHub and Orca are asked again every run and do not change how the logs are read.
+  const { pricing: _pricing, dataDir: _dataDir, github: _github, orca: _orca, ...rest } = config;
   return createHash("sha256")
     .update(JSON.stringify({ rest, classifier, defaults: DEFAULT_INJECTED_PROMPTS }))
     .digest("hex")
@@ -197,10 +288,37 @@ function appendEvents(dataDir: string, events: KantenEvent[]): void {
   for (const [day, lines] of byDay) appendFileSync(eventsFile(dataDir, day), `${lines.join("\n")}\n`);
 }
 
-function readEvents(dataDir: string, utcDate: string): KantenEvent[] {
+function outcomesFile(dataDir: string, utcDate: string): string {
+  return join(dataDir, "outcomes", `${utcDate}.jsonl`);
+}
+
+/**
+ * Append the outcomes that are not already in their day's file, and return those. A merge read again
+ * with the same content is not written twice; one whose content changed is, and the later line wins.
+ */
+function appendOutcomes(dataDir: string, events: OutcomeEvent[]): OutcomeEvent[] {
+  const added: OutcomeEvent[] = [];
+  const byDay = new Map<string, OutcomeEvent[]>();
+  for (const e of events) {
+    const day = new Date(e.ts).toISOString().slice(0, 10);
+    byDay.set(day, [...(byDay.get(day) ?? []), e]);
+  }
+  for (const [day, list] of byDay) {
+    const file = outcomesFile(dataDir, day);
+    const existing = new Set(readJsonl<OutcomeEvent>(file).map((e) => JSON.stringify(e)));
+    const lines = list.map((e) => JSON.stringify(e)).filter((l) => !existing.has(l));
+    if (lines.length === 0) continue;
+    mkdirSync(join(dataDir, "outcomes"), { recursive: true });
+    appendFileSync(file, `${lines.join("\n")}\n`);
+    for (const l of lines) added.push(JSON.parse(l) as OutcomeEvent);
+  }
+  return added;
+}
+
+function readJsonl<T>(file: string): T[] {
   let raw: string;
   try {
-    raw = readFileSync(eventsFile(dataDir, utcDate), "utf8");
+    raw = readFileSync(file, "utf8");
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === "ENOENT") return [];
     throw err;
@@ -208,7 +326,7 @@ function readEvents(dataDir: string, utcDate: string): KantenEvent[] {
   return raw
     .split("\n")
     .filter((l) => l !== "")
-    .map((l) => JSON.parse(l) as KantenEvent);
+    .map((l) => JSON.parse(l) as T);
 }
 
 function writeAtomic(path: string, content: string): void {

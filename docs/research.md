@@ -133,9 +133,11 @@ Claude Code には公式の OpenTelemetry による計測（環境変数 `CLAUDE
 | `token_usage_record` | — | 応答ごとの `usage`、ターンの累計 `turn_token_usage`、スレッドの累計 `thread_token_usage` |
 | `response_item` | `message`（`role` が `user`・`assistant`・`developer`）、`reasoning`、`custom_tool_call` など | モデルに渡した・返った中身 |
 
-トークンの欄は `input_tokens`・`cached_input_tokens`・`cache_write_input_tokens`・`output_tokens`・`reasoning_output_tokens`・`total_tokens` である。OpenAI の数え方では `cached_input_tokens` は `input_tokens` の内数だと推定する。費用の計算で二重に数えないよう、#5 で作り物のログと ccusage の出力を比べて確かめる（未確認）。
+トークンの欄は `input_tokens`・`cached_input_tokens`・`cache_write_input_tokens`・`output_tokens`・`reasoning_output_tokens`・`total_tokens` である。`cached_input_tokens` は `input_tokens` の内数で、`reasoning_output_tokens` は `output_tokens` の内数である。#5 で作者の手元のログ（Codex CLI 0.164 系）を、本文を読まずに数の関係だけで確かめた。`token_usage_record` の `usage` と `token_count` の `last_token_usage`・`total_token_usage` のどの行でも、`total_tokens` は `input_tokens + output_tokens` と一致し、`cached_input_tokens` が `input_tokens` を、`reasoning_output_tokens` が `output_tokens` を超える行は無かった。OpenAI の API の `usage` も同じ数え方（`prompt_tokens_details.cached_tokens` が内数）である。`cache_write_input_tokens` はどの行でも 0 だったので、内数かどうかは確かめられていない。kanten は内数とみなす。
 
-人のメッセージは、`response_item` の `role: "user"` からは数えない。そこには `<environment_context>` や AGENTS.md の中身のような、Codex が自分で足した文も入るからだ。`task_started` の `turn_trigger` か、`item_completed` の `UserMessage` で数える。古いバージョンでは `event_msg` の `user_message`・`agent_message` で記録されていた（未確認。#5 で古い形も読めるかを確かめる）。
+`token_usage_record` は API の応答 1 回ごとに 1 行あり、`response_id` を持つ。`token_count` は同じ応答の後に、スレッドの累計と直前の応答の分を書く。同じ累計の行が続くこともある。kanten は `token_usage_record` を数え、それが無い古いファイルでは `token_count` の `last_token_usage` を、累計が変わった行だけ数える。
+
+人のメッセージは、`response_item` の `role: "user"` からは数えない。そこには `<environment_context>` や AGENTS.md の中身のような、Codex が自分で足した文も入るからだ。`task_started` の `turn_trigger` か、`item_completed` の `UserMessage` で数える。kanten は `turn_trigger` で人のターンを決め、`UserMessage` の本文を差し込まれた指示のルールに当てる。`UserMessage` は同じ `turn_id` の `task_started` の直後に来る。古いバージョンでは `event_msg` の `user_message`・`agent_message` で記録されていたと言われるが、作者の手元にその形のログは無く、確かめられていない。kanten は古い形の `user_message` を読まない。
 
 ## 4. 設計
 
@@ -197,9 +199,16 @@ JSON で書き、`--config` で場所を渡す。渡さなければ `$XDG_CONFIG
 
 既定で外に出るのは、価格表の取得だけである。設定で切れるようにし、切ったときは同梱の写しを使う。
 
-追加の収集元を有効にしたときは、その収集元が外に問い合わせる。GitHub の収集元は `gh` で GitHub の API に問い合わせ、自分の PR の一覧やチェックの結果を読む。送るのは検索の条件（ユーザー名・リポジトリ・期間）だけである。Orca と Codex の収集元は、手元のコマンドとファイルを読むだけで外に出ない。
+追加の収集元を有効にしたときは、その収集元が外に問い合わせる。GitHub の収集元は `gh` で GitHub の API に問い合わせ、自分の PR の一覧やチェックの結果を読む。送るのは検索の条件（ユーザー名・リポジトリ・期間）と、チェックの結果を読む PR のリポジトリとコミットの SHA だけである。Orca と Codex の収集元は、手元のコマンドとファイルを読むだけで外に出ない。
 
 ログの本文や集計の結果は、どこにも送らない。
+
+### 追加の収集元：GitHub と Orca
+
+GitHub と Orca は、ログではなくコマンドの答えから成果を読む。ログと違って読み直せないもの（Orca の過去の状態）があるので、出来事とは別の `outcomes/` に置き、ログの読み直しでは消さない。決まりの細部は [data.md](data.md) に書いた。
+
+- GitHub：`gh api graphql` の検索で、自分が作者か担当のマージ済みの PR を読む。手でマージしたかは、マージした人が `User` か、自動マージやマージキューの記録（`AUTO_MERGE_ENABLED_EVENT`・`ADDED_TO_MERGE_QUEUE_EVENT`）が無いかで決める。チェックが通った時刻は GitHub Actions の実行（`actions/runs?head_sha=`）から取る。activity-weaver の調査で、fine-grained の PAT では Checks API と commit status が 403 になり、Actions の実行は読めたからである。Actions 以外のチェック（外部の CI など）は見ていない。
+- Orca：`orca worktree list --json` のワークスペースを「項目」とし、ボードの状態（初期値は `todo`・`in-progress`・`in-review`・`completed`）を数える。`orca automations runs --json` で自動実行の状態を数える。Orca は状態が変わった時刻を返さないので、実行のたびの差分で完了を数える。完了の日付は、そのワークスペースの最後の操作の時刻で代える。フォルダーのワークスペースは `worktree list` に出ないので数えていない。
 
 ### ディレクトリの構成
 
@@ -210,6 +219,8 @@ src/
   config.ts           設定ファイルの読み込みと検証（#3）
   events.ts           正規化した出来事の型（#3）
   sources/
+    jsonl.ts          JSONL のログを前回の続きから読む共通の部分
+    command.ts        gh・orca を実行する部分。テストでは作り物に差し替える（#5）
     claude-code/      Claude Code のログの読み込み（#3）
     codex/            Codex のログの読み込み（#5）
     github/  orca/    追加の収集元（#5）
@@ -251,8 +262,10 @@ npm のパッケージとして公開するときは、Node は `node_modules` �
 
 ## 6. 決まっていないこと
 
-- Codex の `cached_input_tokens` が `input_tokens` の内数か（#5 で確かめる）
-- Codex の古いバージョンのログの形（#5）
+- Codex の `cache_write_input_tokens` が `input_tokens` の内数か。手元のログでは常に 0 だった。`cached_input_tokens` が内数であることは #5 で確かめた
+- Codex の古いバージョンのログの形（`event_msg` の `user_message`）。手元に無く、確かめられていない
+- Codex の介入の内訳の分類。分類器の口（`ClassifyInput.source`）が今は `claude-code` だけなので、#4 の後で Codex の本文も渡す
+- Codex の費用。同梱と取得する価格表を Claude のモデルに絞っているので、Codex の応答は価格表に無いものとして数える
 - Orca の `worktree create --prompt` で子のエージェントに渡した最初の指示は、人が打った文と同じ `origin.kind: "human"`・`typed` で記録される。書き出しが決まっていないので、同梱のルールでは除けない。使う人が設定のルールで足す
 
 離席とみなす間隔の上限の初期値は 8 時間にした。#3 で作者の環境の分布を見たところ、待ち時間は数分のものが大半で、長いほうに裾が伸びていた。8 時間を超えるのは主に夜をまたぐ間隔と推定し、それより短い間隔は、人がほかの仕事をしていてエージェントが待っていた時間として残す。分布の数字はコミットしていない。
