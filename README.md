@@ -54,7 +54,7 @@ pnpm kanten serve
 
 画面の「プランの利用状況」には、週の枠と 5 時間の枠の使用率を出す。上限はトークン数では公開されておらず、エージェントが報告する割合だけが分かる。
 
-Codex は、設定で `codex.enabled` を有効にすれば、`collect` がセッションのログから使用率を読む。
+Codex は、設定で `codex.enabled` を有効にすれば、`collect` がセッションのログから使用率を読む。前の版の kanten ですでに読んだログの分も入れるには、一度 `kanten collect --rebuild` を実行する。
 
 Claude Code はセッションのログに使用率を残さない。statusLine のコマンドに渡る JSON にだけ入るので、statusLine から `kanten statusline-record` を呼んで記録する。`~/.claude/settings.json` の `statusLine` を次のように書く。`/path/to/node` と `/path/to/kanten` は「常駐させる」の節と同じように置き換える。
 
