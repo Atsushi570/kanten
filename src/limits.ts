@@ -1,4 +1,4 @@
-import { appendFileSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import type { SessionSource } from "./events.ts";
 
@@ -89,34 +89,23 @@ export function limitsFile(dataDir: string, source: SessionSource, utcDate: stri
 }
 
 /**
- * Add Codex's readings and keep only those that differ from the reading before them, in time order across
- * every thread. The files from the earliest new reading's day on are written again; only `collect` writes
- * them, so nothing else can be appending to them meanwhile. A reading whose id is already kept is not added.
+ * Append Codex's readings to the files of their UTC days. Every reading is kept, repeats included: a log
+ * read later may hold an older reading that falls between two equal ones, and the screen drops repeats
+ * when it reads them. A reading whose id is already in its file is not written again.
  */
-export function writeCodexLimitSamples(dataDir: string, samples: LimitSample[]): void {
-  if (samples.length === 0) return;
-  const from = samples.map((s) => s.ts.slice(0, 10)).sort()[0] as string;
-  const dir = limitsDir(dataDir, "codex");
-  const names = limitFileNames(dataDir, "codex");
-  const before = names.filter((n) => n.slice(0, 10) < from).at(-1);
-  let last: LimitSample | undefined = before === undefined ? undefined : readSamples(join(dir, before)).at(-1);
-  const rewritten = names.filter((n) => n.slice(0, 10) >= from);
-  const byId = new Map<string, LimitSample>();
-  for (const s of [...rewritten.flatMap((n) => readSamples(join(dir, n))), ...samples]) byId.set(s.id, s);
-  const byDay = new Map<string, string[]>();
-  for (const s of [...byId.values()].sort((a, b) => a.ts.localeCompare(b.ts) || a.id.localeCompare(b.id))) {
-    if (last !== undefined && sameWindows(last, s)) continue;
-    last = s;
+export function appendCodexLimitSamples(dataDir: string, samples: LimitSample[]): void {
+  const byDay = new Map<string, LimitSample[]>();
+  for (const s of samples) {
     const day = s.ts.slice(0, 10);
-    byDay.set(day, [...(byDay.get(day) ?? []), JSON.stringify(s)]);
+    byDay.set(day, [...(byDay.get(day) ?? []), s]);
   }
-  mkdirSync(dir, { recursive: true });
-  for (const n of rewritten) if (!byDay.has(n.slice(0, 10))) rmSync(join(dir, n));
-  for (const [day, lines] of byDay) {
+  for (const [day, list] of byDay) {
     const file = limitsFile(dataDir, "codex", day);
-    const tmp = `${file}.tmp-${process.pid}`;
-    writeFileSync(tmp, `${lines.join("\n")}\n`);
-    renameSync(tmp, file);
+    const ids = new Set(readSamples(file).map((s) => s.id));
+    const lines = list.filter((s) => !ids.has(s.id) && ids.add(s.id)).map((s) => JSON.stringify(s));
+    if (lines.length === 0) continue;
+    mkdirSync(limitsDir(dataDir, "codex"), { recursive: true });
+    appendFileSync(file, `${lines.join("\n")}\n`);
   }
 }
 
@@ -144,14 +133,19 @@ export function dropLimitSamples(dataDir: string, source: SessionSource): void {
   rmSync(limitsDir(dataDir, source), { recursive: true, force: true });
 }
 
-/** Readings from the UTC day `from` on (all when null), oldest first. Lines that cannot be read are skipped. */
+/**
+ * Readings from the UTC day `from` on (all when null), oldest first. A reading that says the same as the
+ * one before it from the same source is left out. Lines that cannot be read are skipped.
+ */
 export function readLimitSamples(dataDir: string, from: string | null): LimitSample[] {
-  return SOURCES.flatMap((source) =>
-    limitFileNames(dataDir, source)
+  return SOURCES.flatMap((source) => {
+    const all = limitFileNames(dataDir, source)
       .filter((name) => from === null || name.slice(0, 10) >= from)
       .flatMap((name) => readSamples(join(limitsDir(dataDir, source), name)))
-      .filter((s) => s.source === source),
-  ).sort((a, b) => a.ts.localeCompare(b.ts));
+      .filter((s) => s.source === source)
+      .sort((a, b) => a.ts.localeCompare(b.ts) || a.id.localeCompare(b.id));
+    return all.filter((s, i) => i === 0 || !sameWindows(all[i - 1] as LimitSample, s));
+  }).sort((a, b) => a.ts.localeCompare(b.ts));
 }
 
 function limitFileNames(dataDir: string, source: SessionSource): string[] {

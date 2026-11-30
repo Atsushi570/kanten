@@ -170,10 +170,7 @@ export class CodexParser {
     }
   }
 
-  /**
-   * The plan's usage limits of every token count. Repeats are dropped when they are written, across
-   * threads: a thread can repeat its own last value after another thread reported a different one.
-   */
+  /** The plan's usage limits of every token count. Repeats are kept; the screen drops them in time order. */
   #limits(rateLimits: unknown, base: SessionBase): KantenEvent[] | null {
     const windows = codexLimits(rateLimits);
     if (windows === null) return null;

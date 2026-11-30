@@ -59,7 +59,7 @@ const ROLLOUT = [
     usage: { input_tokens: 10, output_tokens: 1 },
   }),
   tokenCount("2026-11-13T16:00:05.000Z", limits(10, 30)),
-  // The same values again: not written twice.
+  // The same values again: not shown twice.
   tokenCount("2026-11-13T16:00:06.000Z", limits(10, 30)),
   // Another kind of limit is not Codex's own and is left out.
   tokenCount("2026-11-13T16:00:07.000Z", limits(99, 99, "premium")),
@@ -168,6 +168,30 @@ test("Codex readings are compared across threads in time order, read at once or 
   ];
   assert.deepEqual(await run(false), expected);
   assert.deepEqual(await run(true), expected);
+
+  // A reading older than ones already kept arrives in a later run, between two equal readings.
+  const { root, config } = codexSetup();
+  const sessions = join(root, "codex", "sessions", "2026", "11", "13");
+  writeFileSync(join(sessions, "rollout-2026-11-13T16-00-00-thread-l.jsonl"), "");
+  const late = thread("thread-c", [
+    ["2026-11-13T10:00:00.000Z", 10],
+    ["2026-11-13T12:00:00.000Z", 10],
+  ]);
+  writeFileSync(join(sessions, "rollout-c.jsonl"), `${late.join("\n")}\n`);
+  await collect(config);
+  writeFileSync(
+    join(sessions, "rollout-d.jsonl"),
+    `${thread("thread-d", [["2026-11-13T11:00:00.000Z", 20]]).join("\n")}\n`,
+  );
+  await collect(config);
+  assert.deepEqual(
+    readLimitSamples(config.dataDir, null).map((s) => [s.ts, s.fiveHour?.usedPercent]),
+    [
+      ["2026-11-13T10:00:00.000Z", 10],
+      ["2026-11-13T11:00:00.000Z", 20],
+      ["2026-11-13T12:00:00.000Z", 10],
+    ],
+  );
 });
 
 function statuslineSetup(configBody: Row | string) {
