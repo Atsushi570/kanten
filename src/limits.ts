@@ -1,5 +1,5 @@
-import { appendFileSync, mkdirSync, readdirSync, readFileSync, rmSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { appendFileSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import type { SessionSource } from "./events.ts";
 
 /**
@@ -89,21 +89,34 @@ export function limitsFile(dataDir: string, source: SessionSource, utcDate: stri
 }
 
 /**
- * Append readings to the files of their UTC days. A reading whose id is already in its file is not
- * written again, so reading the same log twice adds nothing.
+ * Add Codex's readings and keep only those that differ from the reading before them, in time order across
+ * every thread. The files from the earliest new reading's day on are written again; only `collect` writes
+ * them, so nothing else can be appending to them meanwhile. A reading whose id is already kept is not added.
  */
-export function appendLimitSamples(dataDir: string, samples: LimitSample[]): void {
-  const byFile = new Map<string, LimitSample[]>();
-  for (const s of samples) {
-    const file = limitsFile(dataDir, s.source, s.ts.slice(0, 10));
-    byFile.set(file, [...(byFile.get(file) ?? []), s]);
+export function writeCodexLimitSamples(dataDir: string, samples: LimitSample[]): void {
+  if (samples.length === 0) return;
+  const from = samples.map((s) => s.ts.slice(0, 10)).sort()[0] as string;
+  const dir = limitsDir(dataDir, "codex");
+  const names = limitFileNames(dataDir, "codex");
+  const before = names.filter((n) => n.slice(0, 10) < from).at(-1);
+  let last: LimitSample | undefined = before === undefined ? undefined : readSamples(join(dir, before)).at(-1);
+  const rewritten = names.filter((n) => n.slice(0, 10) >= from);
+  const byId = new Map<string, LimitSample>();
+  for (const s of [...rewritten.flatMap((n) => readSamples(join(dir, n))), ...samples]) byId.set(s.id, s);
+  const byDay = new Map<string, string[]>();
+  for (const s of [...byId.values()].sort((a, b) => a.ts.localeCompare(b.ts) || a.id.localeCompare(b.id))) {
+    if (last !== undefined && sameWindows(last, s)) continue;
+    last = s;
+    const day = s.ts.slice(0, 10);
+    byDay.set(day, [...(byDay.get(day) ?? []), JSON.stringify(s)]);
   }
-  for (const [file, list] of byFile) {
-    const ids = new Set(readSamples(file).map((s) => s.id));
-    const lines = list.filter((s) => !ids.has(s.id) && ids.add(s.id)).map((s) => JSON.stringify(s));
-    if (lines.length === 0) continue;
-    mkdirSync(dirname(file), { recursive: true });
-    appendFileSync(file, `${lines.join("\n")}\n`);
+  mkdirSync(dir, { recursive: true });
+  for (const n of rewritten) if (!byDay.has(n.slice(0, 10))) rmSync(join(dir, n));
+  for (const [day, lines] of byDay) {
+    const file = limitsFile(dataDir, "codex", day);
+    const tmp = `${file}.tmp-${process.pid}`;
+    writeFileSync(tmp, `${lines.join("\n")}\n`);
+    renameSync(tmp, file);
   }
 }
 

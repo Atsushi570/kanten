@@ -164,7 +164,7 @@ GitHub と Orca の成果は `outcomes/` に別に置く。型は `src/events.ts
 
 収集元ごとの読み方は次のとおりである。
 
-- Codex：`codex.enabled` が `true` のとき、`collect` がセッションのログの `token_count` の出来事から `rate_limits` を読む。`primary` と `secondary` のうち、`window_minutes` が 300 のものを 5 時間の枠、10080 のものを週の枠にする。`limit_id` が `codex` 以外の上限は読まない。同じスレッドの前の行と値が同じなら書かない。`id` は `codex:<スレッド ID>:limits:<時刻>` で、同じ `id` の行は 2 度書かない。対象外のプロジェクトのセッションと、`since` より前の分は残さない。読み直しのときは `limits/codex/` を消して、ログから書き直す。この機能より前の版で読み終えたログの使用率は、`kanten collect --rebuild` で読み直すと入る
+- Codex：`codex.enabled` が `true` のとき、`collect` がセッションのログの `token_count` の出来事から `rate_limits` を読む。`primary` と `secondary` のうち、`window_minutes` が 300 のものを 5 時間の枠、10080 のものを週の枠にする。`limit_id` が `codex` 以外の上限は読まない。すべてのスレッドの値を時刻順に並べ、直前の値と同じものは書かない。スレッドごとに比べないのは、あるスレッドが自分の前の値をもう一度報告するまでの間に、別のスレッドが違う値を報告していることがあるからである。新しい値の最も早い日から後の Codex のファイルは、`collect` がまとめて書き直す。`id` は `codex:<スレッド ID>:limits:<時刻>` である。対象外のプロジェクトのセッションと、`since` より前の分は残さない。読み直しのときは `limits/codex/` を消して、ログから書き直す。この機能より前の版で読み終えたログの使用率は、`kanten collect --rebuild` で読み直すと入る
 - Claude Code：セッションのログに使用率は無い。statusLine のコマンドに渡る JSON の `rate_limits.five_hour`・`rate_limits.seven_day`（`used_percentage` と `resets_at`）を、`kanten statusline-record` が書く。Pro・Max などのプランで、セッションの最初の応答のあとから値が入る。前の Claude Code の行（前の日のファイルのものでもよい）と値が同じなら書かない。後から読み直せないので、読み直しでも消さない
 
 ### statusline-record

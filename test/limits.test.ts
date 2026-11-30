@@ -1,6 +1,15 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  appendFileSync,
+  cpSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
@@ -127,6 +136,38 @@ test("Codex's usage limits are kept with their reset times, once per change", as
     readLimitSamples(config.dataDir, null).map((s) => s.id),
     [claude.id, "codex:thread-l:limits:2026-11-13T16:00:05.000Z", "codex:thread-l:limits:2026-11-13T16:00:09.000Z"],
   );
+});
+
+test("Codex readings are compared across threads in time order, read at once or in two runs", async () => {
+  const thread = (id: string, rows: [string, number][]) => [
+    line("2026-11-13T15:00:00.000Z", "session_meta", { id, cwd: "/work/alpha", source: "cli" }),
+    ...rows.map(([ts, five]) => tokenCount(ts, limits(five, 30))),
+  ];
+  // A says 10%, B 20%, then A 10% again; B also repeats A's first value, which is not written twice.
+  const a1 = thread("thread-a", [["2026-11-13T16:00:00.000Z", 10]]);
+  const a2: string[] = [tokenCount("2026-11-13T16:02:00.000Z", limits(10, 30))];
+  const b = thread("thread-b", [
+    ["2026-11-13T16:00:30.000Z", 10],
+    ["2026-11-13T16:01:00.000Z", 20],
+  ]);
+  const run = async (twoRuns: boolean) => {
+    const { root, config } = codexSetup();
+    const sessions = join(root, "codex", "sessions", "2026", "11", "13");
+    writeFileSync(join(sessions, "rollout-2026-11-13T16-00-00-thread-l.jsonl"), "");
+    writeFileSync(join(sessions, "rollout-a.jsonl"), `${a1.join("\n")}\n`);
+    writeFileSync(join(sessions, "rollout-b.jsonl"), `${b.join("\n")}\n`);
+    if (twoRuns) await collect(config);
+    appendFileSync(join(sessions, "rollout-a.jsonl"), `${a2.join("\n")}\n`);
+    await collect(config);
+    return readLimitSamples(config.dataDir, null).map((s) => [s.ts, s.fiveHour?.usedPercent]);
+  };
+  const expected = [
+    ["2026-11-13T16:00:00.000Z", 10],
+    ["2026-11-13T16:01:00.000Z", 20],
+    ["2026-11-13T16:02:00.000Z", 10],
+  ];
+  assert.deepEqual(await run(false), expected);
+  assert.deepEqual(await run(true), expected);
 });
 
 function statuslineSetup(configBody: Row | string) {

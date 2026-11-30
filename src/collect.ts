@@ -6,7 +6,7 @@ import type { Classifier } from "./classify/index.ts";
 import { KeywordClassifier } from "./classify/keywords.ts";
 import { type Config, DEFAULT_INJECTED_PROMPTS, excludeMatcher } from "./config.ts";
 import type { KantenEvent, OutcomeEvent, RateLimitsEvent } from "./events.ts";
-import { appendLimitSamples, dropLimitSamples, type LimitSample } from "./limits.ts";
+import { dropLimitSamples, type LimitSample, writeCodexLimitSamples } from "./limits.ts";
 import { loadPricing } from "./pricing/index.ts";
 import { type FileState, readClaudeCode } from "./sources/claude-code/read.ts";
 import { type CodexFileState, readCodex } from "./sources/codex/read.ts";
@@ -161,7 +161,10 @@ export async function collect(config: Config, opts: CollectOptions = {}): Promis
     dataDir,
     logEvents.filter((e) => e.type !== "rate-limits"),
   );
-  appendLimitSamples(dataDir, logEvents.filter((e): e is RateLimitsEvent => e.type === "rate-limits").map(limitSample));
+  writeCodexLimitSamples(
+    dataDir,
+    logEvents.filter((e): e is RateLimitsEvent => e.type === "rate-limits").map(limitSample),
+  );
 
   const outcomes: OutcomeEvent[] = [];
   const outcomeSources: OutcomeSource[] = [];

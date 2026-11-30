@@ -1,7 +1,7 @@
 import { UNCLASSIFIED } from "../../classify/index.ts";
 import type { PromptRule } from "../../config.ts";
 import type { KantenEvent, ResponseEvent, Usage } from "../../events.ts";
-import { codexLimits, type LimitWindows, sameWindows } from "../../limits.ts";
+import { codexLimits } from "../../limits.ts";
 import { compileRule } from "../claude-code/parse.ts";
 
 export interface CodexParseOptions {
@@ -30,8 +30,6 @@ export interface CodexParseState {
   running: ResponseEvent[];
   /** Thread total of the last token count used, to skip repeats. */
   lastTotal: number | null;
-  /** The last usage limits written, to skip repeats. Missing in states saved before limits were read. */
-  lastLimits?: LimitWindows | null;
 }
 
 export const INITIAL_CODEX_STATE: CodexParseState = {
@@ -45,7 +43,6 @@ export const INITIAL_CODEX_STATE: CodexParseState = {
   hasRecords: false,
   running: [],
   lastTotal: null,
-  lastLimits: null,
 };
 
 type Row = Record<string, unknown>;
@@ -173,13 +170,13 @@ export class CodexParser {
     }
   }
 
-  /** The plan's usage limits, when they differ from the last ones written for this thread. */
+  /**
+   * The plan's usage limits of every token count. Repeats are dropped when they are written, across
+   * threads: a thread can repeat its own last value after another thread reported a different one.
+   */
   #limits(rateLimits: unknown, base: SessionBase): KantenEvent[] | null {
     const windows = codexLimits(rateLimits);
     if (windows === null) return null;
-    const last = this.state.lastLimits ?? null;
-    if (last !== null && sameWindows(last, windows)) return null;
-    this.state.lastLimits = windows;
     return [{ ...base, id: `codex:${base.sessionId}:limits:${base.ts}`, type: "rate-limits", ...windows }];
   }
 
