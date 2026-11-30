@@ -1,0 +1,12 @@
+{
+  "timezone": "America/Denver",
+  "since": "2026-01-01",
+  "excludeProjects": ["~/private/**", "/work/clients/*/confidential"],
+  "awayThresholdMinutes": 480,
+  "pricing": { "fetch": true },
+  "claudeCode": {
+    "injectedPrompts": ["Daily check from my-scheduler:", { "regex": "^\\[bot-[a-z]+\\]" }],
+    "useDefaultInjectedPrompts": true,
+    "countSdkPrompts": false
+  }
+}

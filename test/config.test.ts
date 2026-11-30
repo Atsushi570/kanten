@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { ConfigError, excludeMatcher, parseConfig } from "../src/config.ts";
 
@@ -31,4 +32,9 @@ test("excludeProjects matches a directory and everything below it", () => {
   assert.equal(excluded("/clients/acme/private/x"), true);
   assert.equal(excluded("/clients/acme/sub/private"), false);
   assert.equal(excluded("/tmp/a/b/scratch"), true);
+});
+
+test("the example config in the repository is valid", () => {
+  const example = JSON.parse(readFileSync(new URL("../config.example.json", import.meta.url), "utf8"));
+  assert.doesNotThrow(() => parseConfig(example, env));
 });

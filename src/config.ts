@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -43,7 +43,10 @@ function defaultDataDir(env: NodeJS.ProcessEnv): string {
   return join(base, "kanten");
 }
 
-/** Same places ccusage reads: CLAUDE_CONFIG_DIR (comma separated), else both default homes. */
+/**
+ * Same places ccusage reads: CLAUDE_CONFIG_DIR (comma separated), else both default homes.
+ * Of the default homes, only those that exist are kept, so that a missing one does not warn every run.
+ */
 function defaultProjectsDirs(env: NodeJS.ProcessEnv): string[] {
   if (env.CLAUDE_CONFIG_DIR) {
     return env.CLAUDE_CONFIG_DIR.split(",")
@@ -51,7 +54,9 @@ function defaultProjectsDirs(env: NodeJS.ProcessEnv): string[] {
       .filter((d) => d !== "")
       .map((d) => join(expandHome(d), "projects"));
   }
-  return [join(homedir(), ".config", "claude", "projects"), join(homedir(), ".claude", "projects")];
+  const dirs = [join(homedir(), ".config", "claude", "projects"), join(homedir(), ".claude", "projects")];
+  const existing = dirs.filter((d) => existsSync(d));
+  return existing.length > 0 ? existing : dirs;
 }
 
 export function expandHome(p: string): string {
