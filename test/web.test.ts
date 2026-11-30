@@ -208,7 +208,7 @@ test("the four numbers on top are pooled over each week and compared with the we
       kpi: KPI,
     }),
   );
-  assert.match(same, /余計な介入の割合.*?class="delta flat"><span aria-hidden="true">→<\/span> ±0 pt/);
+  assert.match(same, /余計な介入の割合.*?class="delta flat">±0 pt/);
 });
 
 test("the trend has each day's values and the 7-day moving average, and marks days with few interventions", () => {
