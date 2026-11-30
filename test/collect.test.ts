@@ -63,7 +63,10 @@ test("counts interventions, waits, responses and tokens per day", async () => {
   const t = d.totals;
   // alpha: a01, a07, a11 (slash command), a14, a17. beta: b01, b04 (shell), b08 (old slash command).
   assert.equal(t.interventions, 8);
-  assert.deepEqual(t.byCategory, { unclassified: 8 });
+  // The bundled keywords: a07 "OK" is a plain OK, b04 (shell) and b08 (/clear) are operations.
+  assert.deepEqual(t.byCategory, { request: 5, ack: 1, operation: 2 });
+  // Both sessions start with development: "Fix the login bug" and "Please refactor the parser".
+  assert.deepEqual(t.byWorkType, { dev: { interventions: 8, byCategory: { request: 5, ack: 1, operation: 2 } } });
   assert.equal(t.injectedPrompts, 1); // a09, Orca's orchestration notice
   assert.equal(t.interrupts, 1); // a13
   const hours = Array.from({ length: 24 }, () => 0);
@@ -121,6 +124,7 @@ test("no message text reaches the data directory; the classifier sees it in memo
       seen.push(text);
       return kind === "message" && text === "OK" ? "ok-only" : kind;
     },
+    workType: ({ project }) => project.split("/").at(-1) ?? "",
   };
   await collect(config, { classifier, classifierFingerprint: "test" });
   assert.ok(seen.includes("Fix the login bug"));
@@ -130,6 +134,12 @@ test("no message text reaches the data directory; the classifier sees it in memo
     command: 2,
     shell: 1,
   });
+  assert.deepEqual(
+    Object.fromEntries(
+      Object.entries(daily(config, "2026-11-13").totals.byWorkType).map(([k, v]) => [k, v.interventions]),
+    ),
+    { alpha: 5, beta: 3 },
+  );
 
   const texts = ["Fix the login bug", "Next task", "Please refactor", "Private work", "login handler", "orchestration"];
   const walk = (dir: string): string[] =>

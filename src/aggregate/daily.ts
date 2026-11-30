@@ -16,6 +16,8 @@ export interface Metrics {
   /** Prompts that tools wrote into sessions (by the injected-prompt rules, or from the SDK). */
   injectedPrompts: number;
   byCategory: Record<string, number>;
+  /** Interventions by the kind of work of their session, with their categories. */
+  byWorkType: Record<string, { interventions: number; byCategory: Record<string, number> }>;
   /** Interventions by local hour, index 0 to 23. */
   byHour: number[];
   wait: {
@@ -88,7 +90,7 @@ export function aggregateDay(date: string, events: KantenEvent[], opts: Aggregat
     switch (e.type) {
       case "intervention": {
         const hour = localDateHour(e.ts, opts.timezone).hour;
-        for (const b of targets) b.intervention(e.category, hour, e.waitMs, awayMs);
+        for (const b of targets) b.intervention(e.category, e.workType, hour, e.waitMs, awayMs);
         break;
       }
       case "injected":
@@ -158,6 +160,7 @@ class Builder {
     interrupts: 0,
     injectedPrompts: 0,
     byCategory: {},
+    byWorkType: {},
     byHour: Array.from({ length: 24 }, () => 0),
     wait: { count: 0, medianMs: null, p90Ms: null, away: 0, noPriorReply: 0 },
     apiResponses: 0,
@@ -169,9 +172,13 @@ class Builder {
   };
   waits: number[] = [];
 
-  intervention(category: string, hour: number, waitMs: number | null, awayMs: number) {
+  intervention(category: string, workType: string, hour: number, waitMs: number | null, awayMs: number) {
     this.m.interventions++;
     this.m.byCategory[category] = (this.m.byCategory[category] ?? 0) + 1;
+    this.m.byWorkType[workType] ??= { interventions: 0, byCategory: {} };
+    const w = this.m.byWorkType[workType];
+    w.interventions++;
+    w.byCategory[category] = (w.byCategory[category] ?? 0) + 1;
     this.m.byHour[hour] = (this.m.byHour[hour] ?? 0) + 1;
     if (waitMs === null) this.m.wait.noPriorReply++;
     else if (waitMs > awayMs) this.m.wait.away++;

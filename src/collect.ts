@@ -2,7 +2,8 @@ import { createHash } from "node:crypto";
 import { appendFileSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { aggregateDay } from "./aggregate/daily.ts";
-import { type Classifier, unclassified } from "./classify/index.ts";
+import type { Classifier } from "./classify/index.ts";
+import { KeywordClassifier } from "./classify/keywords.ts";
 import { type Config, DEFAULT_INJECTED_PROMPTS, excludeMatcher } from "./config.ts";
 import type { KantenEvent } from "./events.ts";
 import { loadPricing } from "./pricing/index.ts";
@@ -27,6 +28,7 @@ interface State {
 
 export interface CollectOptions {
   rebuild?: boolean;
+  /** Replaces the keyword classifier built from `config.classify`, for example with one that asks an LLM. */
   classifier?: Classifier;
   /** Changes when the classifier's settings change, so that a new classifier triggers a rebuild. */
   classifierFingerprint?: string;
@@ -53,7 +55,9 @@ export async function collect(config: Config, opts: CollectOptions = {}): Promis
   const warn = opts.warn ?? (() => {});
   const dataDir = config.dataDir;
   const statePath = join(dataDir, "state.json");
-  const fingerprint = fingerprintOf(config, opts.classifierFingerprint ?? "unclassified");
+  const keywords = opts.classifier ? null : new KeywordClassifier(config.classify);
+  const classifier = opts.classifier ?? (keywords as KeywordClassifier);
+  const fingerprint = fingerprintOf(config, keywords?.fingerprint ?? opts.classifierFingerprint ?? "custom");
 
   let state = readState(statePath);
   let rebuilt = false;
@@ -77,7 +81,7 @@ export async function collect(config: Config, opts: CollectOptions = {}): Promis
     injectedPrompts: [...(cc.useDefaultInjectedPrompts ? DEFAULT_INJECTED_PROMPTS : []), ...cc.injectedPrompts],
     ignoredPrefixes: cc.ignoredPrefixes,
     countSdkPrompts: cc.countSdkPrompts,
-    classifier: opts.classifier ?? unclassified,
+    classifier,
     // The day before `since` is kept too, so that a subagent's copy on the first day can find its parent.
     keep: (e) => !isExcluded(e.project) && (keepFrom === null || localDateHour(e.ts, tz).date >= keepFrom),
   });
