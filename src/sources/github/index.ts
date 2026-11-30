@@ -52,6 +52,7 @@ interface PullRequest {
  */
 export async function collectGithub(opts: GithubOptions): Promise<GithubResult> {
   const prs = new Map<string, PullRequest>();
+  // Several repo: qualifiers in one search are ORed: each repository's matches are added up.
   for (const role of ["author", "assignee"]) {
     const q = [`is:pr`, `is:merged`, `${role}:@me`, `merged:>=${opts.from}`, ...opts.repos.map((r) => `repo:${r}`)];
     for (const pr of await search(opts, q.join(" "))) prs.set(pr.id, pr);

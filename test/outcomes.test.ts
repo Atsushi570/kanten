@@ -344,3 +344,24 @@ test("GitHub: changing the repositories recounts written merges and starts the s
   assert.deepEqual(result.days, ["2026-11-20", "2026-11-21"]);
   assert.equal(daily(config, "2026-11-20").outcomes?.github?.mergedPrs, 2);
 });
+
+test("turning an outcome source off or on rewrites the days that have outcomes", async () => {
+  const config = setup({ orca: { enabled: true } });
+  const { run } = fakeRun([
+    [
+      "worktree list",
+      () => ({ ok: true, result: { worktrees: [worktree("a", "in-review", "2026-11-20T08:00:00Z")] } }),
+    ],
+    ["automations runs", () => ({ ok: true, result: { runs: [] } })],
+  ]);
+  await collect(config, { runCommand: run, now: () => new Date("2026-11-20T09:00:00Z") });
+  assert.ok(daily(config, "2026-11-20").outcomes?.orca);
+
+  const off = { ...config, orca: { ...config.orca, enabled: false } };
+  const result = await collect(off, { runCommand: run, now: () => new Date("2026-11-21T09:00:00Z") });
+  assert.deepEqual(result.days, ["2026-11-20"]);
+  assert.equal(daily(config, "2026-11-20").outcomes, undefined);
+
+  await collect(config, { runCommand: run, now: () => new Date("2026-11-22T09:00:00Z") });
+  assert.equal(daily(config, "2026-11-20").outcomes?.orca?.items?.total, 1);
+});

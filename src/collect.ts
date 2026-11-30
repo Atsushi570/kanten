@@ -29,6 +29,8 @@ interface State {
     github?: { fetchedThrough?: string; scope?: string };
     orca?: OrcaState;
   };
+  /** The outcome sources enabled at the last run. When they change, every day with outcomes is written again. */
+  outcomeSources?: OutcomeSource[];
   lastRun?: { at: string; sources: Record<string, SourceRun> };
 }
 
@@ -81,9 +83,11 @@ export async function collect(config: Config, opts: CollectOptions = {}): Promis
     rmSync(join(dataDir, "daily"), { recursive: true, force: true });
     // Outcomes are kept, and so is what GitHub and Orca were last seen to be: Orca's past cannot be read again.
     const { github, orca } = state?.sources ?? {};
+    const previousOutcomeSources = state?.outcomeSources;
     state = { version: STATE_VERSION, fingerprint, sources: { "claude-code": { files: {} } } };
     if (github) state.sources.github = github;
     if (orca) state.sources.orca = orca;
+    if (previousOutcomeSources) state.outcomeSources = previousOutcomeSources;
     rebuilt = true;
   }
   state ??= { version: STATE_VERSION, fingerprint, sources: { "claude-code": { files: {} } } };
@@ -191,6 +195,8 @@ export async function collect(config: Config, opts: CollectOptions = {}): Promis
     outcomes.push(...events);
   }
   const newOutcomes = appendOutcomes(dataDir, outcomes);
+  if (JSON.stringify(state.outcomeSources ?? []) !== JSON.stringify(outcomeSources)) rewriteOutcomeDays = true;
+  state.outcomeSources = outcomeSources;
 
   const days = [
     ...new Set([
