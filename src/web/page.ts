@@ -318,7 +318,8 @@ function trendChart(model: Model): string {
   const t = model.trend;
   const fmtRatio = (v: number | null) => (v === null ? "—" : fmtPct(v));
   const fmtAuto = (v: number | null) => (v === null ? "—" : fmtNum(v, 1));
-  // Faded days may jump far above the rest; the axis follows the averages and the days that are not faded.
+  // Faded days may jump far above the rest; the axis follows the averages and the days that are not faded,
+  // and the points above it are drawn as arrows at the top.
   const autoMax = Math.max(0, ...t.flatMap((p) => [p.avg.autonomy ?? 0, p.low ? 0 : (p.day.autonomy ?? 0)]));
   const shareSeries = SHARE_SERIES.map((s) =>
     s.key === "lateNightShare" ? { ...s, label: `深夜（${hoursLabel(model.kpi.lateNightHours)}）の介入の割合` } : s,
@@ -347,7 +348,7 @@ function trendChart(model: Model): string {
   );
   return `<section class="card" aria-labelledby="h-trend">
 <h2 id="h-trend">比率と自走度の推移</h2>
-<p class="note">線は ${WINDOW_DAYS} 日の移動平均（${WINDOW_DAYS} 日の介入をまとめた割合）、点はその日の値である。介入が ${model.kpi.lowDayInterventions} 件未満の日の点は薄く表示する。</p>
+<p class="note">線は ${WINDOW_DAYS} 日の移動平均（${WINDOW_DAYS} 日の介入をまとめた割合）、点はその日の値である。介入が ${model.kpi.lowDayInterventions} 件未満の日の点は薄く表示する。軸の上端を超える点は、上端に ▲ で示す。</p>
 <h3>割合</h3>
 ${lineLegend(shareSeries)}
 ${linePlot(t, shareSeries, { max: 1, ticks: [0, 0.25, 0.5, 0.75, 1] }, model.initiatives, fmtPct, fmtRatio)}
@@ -400,7 +401,9 @@ function linePlot(
         const v = p.day[s.key];
         if (v === null) return "";
         const tip = `${p.date}（${weekday(p.date)}） ${s.label} ${fmtValue(v)}（${WINDOW_DAYS} 日の平均 ${fmtValue(p.avg[s.key])}） 介入 ${p.interventions}`;
-        return `<span class="pt${p.low ? " low" : ""}" style="left:${pct((i + 0.5) / n)};bottom:${pct(1 - y(v) / 100)};background:${s.color}" title="${esc(tip)}"></span>`;
+        // A value above the axis is drawn as an arrow at the top, so it does not read as the top value.
+        const over = v > scale.max;
+        return `<span class="pt${p.low ? " low" : ""}${over ? " over" : ""}" style="left:${pct((i + 0.5) / n)};bottom:${pct(1 - y(v) / 100)};background:${s.color}" title="${esc(tip)}"></span>`;
       }),
     )
     .join("");
@@ -725,6 +728,7 @@ main{display:grid;gap:16px}
 .pts{position:absolute;inset:0}
 .pt{position:absolute;width:7px;height:7px;margin:0 0 -3.5px -3.5px;border-radius:50%;border:1px solid var(--surface)}
 .pt.low{opacity:.3}
+.pt.over{width:0;height:0;border-radius:0;background:none!important;border:5px solid transparent;border-top:0;border-bottom:9px solid var(--text-2);margin:0 0 -2px -5px}
 .seg{display:block;border-top:2px solid var(--surface)}
 .col .seg:last-child{border-radius:3px 3px 0 0}
 .mark{position:absolute;top:-6px;bottom:0;border-left:2px dashed var(--text);pointer-events:auto}

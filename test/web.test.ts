@@ -282,6 +282,20 @@ test("the trend has each day's values and the 7-day moving average, and marks da
   assert.equal((html.match(/class="pt"/g) ?? []).length, 2 * 3);
   assert.equal((html.match(/class="pt low"/g) ?? []).length, 3);
   assert.match(html, /<path d="M0\.5 /);
+
+  // A faded day far above the rest does not stretch the axis, and its point is an arrow at the top.
+  const spike = renderPage(
+    buildModel({
+      load: loaded(kpiDay("2026-11-29", { request: 10 }, 20, {}), kpiDay("2026-11-30", { request: 1 }, 100, {})),
+      today: "2026-11-30",
+      range: 14,
+      initiatives: [],
+      kpi: KPI,
+    }),
+  );
+  assert.equal((spike.match(/class="pt low over"[^>]*title="2026-11-30（月） 自走度 100/g) ?? []).length, 1);
+  assert.doesNotMatch(spike, /class="pt over"/);
+  assert.match(spike, /<span>10<\/span>/);
 });
 
 test("the chart of categories shows shares by default and counts with ?view=count", () => {
