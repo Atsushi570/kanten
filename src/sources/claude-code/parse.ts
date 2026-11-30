@@ -13,6 +13,8 @@ export interface ParseOptions {
 export interface ParseState {
   /** Time of the agent's last finished reply that no prompt has followed yet. */
   lastEndTurn: string | null;
+  /** The kind of work, set from the first prompt of the file's session. */
+  workType: string | null;
 }
 
 /** Origin-less lines starting with these were added by Claude Code, not typed. */
@@ -31,7 +33,7 @@ type Row = Record<string, unknown>;
 type UserRow =
   | { kind: "skip" }
   | { kind: "interrupt" }
-  | { kind: "injected" }
+  | { kind: "injected"; text: string }
   | { kind: "human"; text: string; messageKind: MessageKind };
 
 export class RowParser {
@@ -40,11 +42,11 @@ export class RowParser {
   readonly #ignored: string[];
   readonly state: ParseState;
 
-  constructor(opts: ParseOptions, state: ParseState = { lastEndTurn: null }) {
+  constructor(opts: ParseOptions, state?: ParseState) {
     this.#opts = opts;
     this.#rules = opts.injectedPrompts.map(compileRule);
     this.#ignored = [...BUILTIN_IGNORED_PREFIXES, ...opts.ignoredPrefixes];
-    this.state = { ...state };
+    this.state = { lastEndTurn: state?.lastEndTurn ?? null, workType: state?.workType ?? null };
   }
 
   /** Turn one log row into zero or one event. `fallbackId` is used for rows without a uuid. */
@@ -115,6 +117,8 @@ export class RowParser {
         return { ...base, type: "interrupt" as const };
       case "injected":
         this.state.lastEndTurn = null;
+        // A tool's prompt often carries the request itself, so it can set the kind of work.
+        await this.#setWorkType(kind.text, "message", base.project);
         return { ...base, type: "injected" as const };
       case "human": {
         const waitMs =
@@ -122,14 +126,23 @@ export class RowParser {
             ? null
             : Math.max(0, Date.parse(base.ts) - Date.parse(this.state.lastEndTurn));
         this.state.lastEndTurn = null;
-        const category = await this.#opts.classifier.classify({
+        const input = {
           text: kind.text,
           kind: kind.messageKind,
-          source: "claude-code",
-        });
-        return { ...base, type: "intervention" as const, kind: kind.messageKind, category, waitMs };
+          project: base.project,
+          source: "claude-code" as const,
+        };
+        const category = await this.#opts.classifier.classify(input);
+        const workType = await this.#setWorkType(kind.text, kind.messageKind, base.project);
+        return { ...base, type: "intervention" as const, kind: kind.messageKind, category, workType, waitMs };
       }
     }
+  }
+
+  /** The first prompt of the session decides the kind of work; later ones keep it. */
+  async #setWorkType(text: string, kind: MessageKind, project: string): Promise<string> {
+    this.state.workType ??= await this.#opts.classifier.workType({ text, kind, project, source: "claude-code" });
+    return this.state.workType;
   }
 
   /** The table in docs/research.md, "user の行の見分け方", applied top to bottom. */
@@ -171,7 +184,7 @@ export class RowParser {
 
   #candidate(text: string, counted: boolean, messageKind?: MessageKind): UserRow {
     const trimmed = text.trimStart();
-    if (!counted || this.#rules.some((test) => test(trimmed))) return { kind: "injected" };
+    if (!counted || this.#rules.some((test) => test(trimmed))) return { kind: "injected", text };
     return { kind: "human", text, messageKind: messageKind ?? kindOf(trimmed) };
   }
 }

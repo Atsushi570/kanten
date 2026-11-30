@@ -1,6 +1,6 @@
 # データの形と差し込み口
 
-`kanten collect` が書くファイルの形と、後から足す機能（#4 の分類、#5 の追加の収集元、#6 の画面）が使う口を書く。設計の理由は [research.md](research.md) にある。
+`kanten collect` が書くファイルの形と、介入の分類のしかた、後から足す機能（#5 の追加の収集元、#6 の画面）が使う口を書く。設計の理由は [research.md](research.md) にある。
 
 ## データの置き場所
 
@@ -41,7 +41,8 @@
 | `interventions` | 人が打ったメッセージの数。差し込まれた指示と対象外のプロジェクトは入らない |
 | `interrupts` | 人がエージェントの実行を止めた回数。`interventions` には入らない |
 | `injectedPrompts` | 自動化ツールが差し込んだ指示の数（ルールに当たったものと、数えない設定の SDK の指示） |
-| `byCategory` | 介入の内訳。分類器が返した区分ごとの数。#4 までは全部 `unclassified` |
+| `byCategory` | 介入の内訳。分類器が返した区分ごとの数。区分は下の「介入の分類」にある |
+| `byWorkType` | 仕事の種類ごとの `interventions`（介入の数）と `byCategory`（その種類の介入の内訳。差し戻しの数は `byCategory.pushback`） |
 | `byHour` | 介入の数を手元の時刻（0〜23 時）ごとに並べた 24 個の配列。曜日は `date` から求める |
 | `wait.count` | 待ち時間の統計に使った介入の数 |
 | `wait.medianMs`・`wait.p90Ms` | 待ち時間の中央値と 90 パーセンタイル（ミリ秒）。対象が 0 件なら `null`。順位の間は線形補間する |
@@ -73,7 +74,7 @@
 
 | `type` | 中身 |
 |---|---|
-| `intervention` | 人のメッセージ。`kind`（`message`・`command`・`shell`）、`category`、`waitMs`（前に返事の終わりが無ければ `null`） |
+| `intervention` | 人のメッセージ。`kind`（`message`・`command`・`shell`）、`category`、`workType`（セッションの仕事の種類）、`waitMs`（前に返事の終わりが無ければ `null`） |
 | `injected` | 差し込まれた指示 |
 | `interrupt` | 人が実行を止めた |
 | `response` | API の応答。`messageId`・`requestId`・`model`・`sidechain`・`speed`・`usage` |
@@ -81,24 +82,87 @@
 
 #5 で Codex などの収集元を足すときは、同じ出来事に直して同じファイルに追記する。`id` には収集元ごとの接頭辞を付け、ほかの収集元の ID とぶつからないようにする。
 
-## 分類器の口（#4 が実装する）
+## 介入の分類
 
-`src/classify/index.ts` に `Classifier` の型がある。
+介入には、メッセージ 1 件ごとの区分（`category`）と、セッションごとの仕事の種類（`workType`）を付ける。既定はキーワードで分ける分類器（`src/classify/keywords.ts`）で、キーワードの初期値は `src/classify/defaults.ts` に日本語と英語で同梱している。
+
+### 区分
+
+上から順に当て、最初に当たった区分にする。どれにも当たらなければ `request` にする。
+
+| 区分 | 意味 | 例 |
+|---|---|---|
+| `ack` | OK だけの返事。番号や記号だけで選んだ返事も入る | OK・はい、お願いします・続けて・2 で |
+| `pushback` | 差し戻し | 違う・直して・やり直し・日本語で・That's wrong |
+| `status` | 状況の確認 | どうなった？・進捗は？・Any update?・`/status` |
+| `operation` | 人がした操作の報告と、ツールそのものの操作 | マージした・VPN つないだ・ログインした・流した・`!` のシェルのコマンド・`/clear` |
+| `request` | 新規の依頼・判断。上のどれにも当たらないもの | 〜を実装して・B 案で進めて |
+
+`!` で打ったシェルのコマンドは、キーワードを見ずに `operation` にする。スラッシュコマンドは `/<名前> <引数>` の形に直してから当てる。
+
+### 仕事の種類
+
+セッションの最初の指示で決め、そのセッションの介入すべてに付ける。最初の指示は、人が打ったものでも、自動化ツールが差し込んだもの（Orca のワーカーへの依頼など）でもよい。依頼の本文は差し込まれた指示に入っていることが多いからである。
+
+まず作業ディレクトリをどの種類の `projects` のパターンと突き合わせ、当たればその種類にする。Orca のワークスペースの名前（`dev-` などの接頭辞）を使うためである。当たらなければ、最初の指示の本文を下の順にキーワードと突き合わせる。どれにも当たらなければ `other` にする。
+
+| 種類 | 意味 | 同梱のワークスペース名のパターン |
+|---|---|---|
+| `incident` | 障害対応 | `incident-*`・`hotfix-*` |
+| `research` | 調査 | `research-*`・`investigate-*` |
+| `docs` | 資料 | `docs-*`・`doc-*` |
+| `dev` | 開発 | `dev-*`・`feat-*`・`feature-*`・`fix-*` |
+| `discussion` | 議論・相談 | なし |
+| `question` | 小さな質問。1 行の短い問いも入る | なし |
+| `other` | どれにも当たらないもの | |
+
+### キーワードの当て方
+
+本文は、全角を半角に直し（NFKC）、小文字にし、続く空白を 1 つにしてから当てる。
+
+- `only`：メッセージ全体が、並べた語の繰り返しだけでできていれば当たる。句読点・記号・絵文字・空白は無視する。「はい、お願いします。」は `はい` と `お願いします` で当たる
+- `contains`：メッセージのどこかに含まれていれば当たる。英数字で始まる・終わる語は、前後が英数字でないときだけ当たる。`eta?` は `beta?` には当たらない
+- `regex`：正規表現（`u` フラグ付き）で当てる
+- `projects`（仕事の種類だけ）：作業ディレクトリのパターン。書き方は `excludeProjects` と同じである
+
+操作の報告と、操作に触れた依頼（「ログインした人の一覧を作って」「List the PRs I merged」）を分けるため、同梱の操作の語は、日本語では節の終わりに、英語では文の頭にあるときだけ当てる。差し戻しの言語の指定（「日本語で」）や `revert`・`wrong` も、依頼の中の語に当たらないよう正規表現にしてある。それでもキーワードで分ける以上、誤りは残る。たとえば最初の依頼の「このバグを直して」は、Issue で差し戻しの語とした「直して」に当たって `pushback` になる。
+
+キーワードは設定ファイルの `classify` で足せる。区分や種類ごとに `"replaceDefaults": true` を書くと、その区分の同梱の分を使わず、書いた分だけで当てる。
+
+```jsonc
+"classify": {
+  "categories": {
+    "ack": { "only": ["ほい"] },
+    "operation": { "contains": ["vpn"], "replaceDefaults": true }
+  },
+  "workTypes": {
+    "docs": { "projects": ["~/work/handbook"] }
+  }
+}
+```
+
+`categories` に書けるのは `ack`・`pushback`・`status`・`operation`、`workTypes` に書けるのは `other` 以外の種類である。`request` と `other` は当たらなかったときの区分なので、キーワードを持たない。キーワードを変えると、次の実行で全部のログを読み直す。同梱の初期値が kanten の版で変わったときも同じである。
+
+### 分類器の口
+
+`src/classify/index.ts` に `Classifier` の型がある。LLM で分類するときは、これを実装して `collect()` の `classifier` に渡す。
 
 ```ts
 interface ClassifyInput {
   text: string;                              // メッセージの本文。メモリの中だけで使う
   kind: "message" | "command" | "shell";     // スラッシュコマンド、! で打ったシェルのコマンド、それ以外
+  project: string;                           // 作業ディレクトリ
   source: "claude-code";
 }
 interface Classifier {
-  classify(input: ClassifyInput): string | Promise<string>;
+  classify(input: ClassifyInput): string | Promise<string>;   // 人のメッセージ 1 件ごとに呼ぶ
+  workType(input: ClassifyInput): string | Promise<string>;   // セッションの最初の指示で 1 回だけ呼ぶ
 }
 ```
 
-分類器はログを読むときに、人のメッセージ 1 件ごとに呼ばれる。本文がメモリにあるのはこのときだけなので、後から分類し直すことはできない。返した区分の文字列だけが出来事の `category` に残り、日ごとのデータの `byCategory` に集まる。
+分類器はログを読むときに呼ばれる。本文がメモリにあるのはこのときだけなので、返した文字列だけが出来事の `category`・`workType` に残り、日ごとのデータの `byCategory`・`byWorkType` に集まる。
 
-差し込むときは、`collect()` の `classifier` に渡す。あわせて `classifierFingerprint` に、分類器の設定（キーワードの一覧など）から作った文字列を渡す。この文字列が前回と変わると、kanten は全部のログを読み直して作り直す。既定は、すべてに `unclassified` を返す分類器である。
+差し込むときは、あわせて `classifierFingerprint` に、分類器の設定（プロンプトやモデルの名前など）から作った文字列を渡す。この文字列が前回と変わると、kanten は全部のログを読み直して作り直す。`classifier` を渡さなければ、設定の `classify` から作ったキーワードの分類器を使う。すべてに `unclassified` を返す分類器（`unclassified`）もある。
 
 ## 設定ファイル
 
@@ -117,6 +181,8 @@ JSON で書き、`--config` で場所を渡す。渡さなければ `$XDG_CONFIG
 | `claudeCode.useDefaultInjectedPrompts` | `true` | 同梱のルール（Orca の指示）も使うか |
 | `claudeCode.ignoredPrefixes` | `[]` | `origin` の無い行のうち、Claude Code が足した文とみなす書き出し。同梱の一覧に足す |
 | `claudeCode.countSdkPrompts` | `false` | SDK 経由の指示（`promptSource: "sdk"`）を人のメッセージとして数えるか |
+| `classify.categories` | `{}` | 区分ごとに足すキーワード。上の「介入の分類」を参照 |
+| `classify.workTypes` | `{}` | 仕事の種類ごとに足すワークスペース名のパターンとキーワード |
 
 ログの読み方や数え方に関わる項目（`pricing` と `dataDir` 以外のすべて）を変えると、次の実行で全部のログを読み直す。そのとき警告を 1 行出す。
 

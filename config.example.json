@@ -8,5 +8,14 @@
     "injectedPrompts": ["Daily check from my-scheduler:", { "regex": "^\\[bot-[a-z]+\\]" }],
     "useDefaultInjectedPrompts": true,
     "countSdkPrompts": false
+  },
+  "classify": {
+    "categories": {
+      "ack": { "only": ["sure thing"] },
+      "pushback": { "contains": ["not like that"] }
+    },
+    "workTypes": {
+      "docs": { "projects": ["~/work/handbook"] }
+    }
   }
 }

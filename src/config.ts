@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { type ClassifyConfig, parseClassifyConfig } from "./classify/keywords.ts";
 
 /** A rule that marks a prompt as written by a tool rather than a person. A string matches a prefix. */
 export type PromptRule = string | { regex: string };
@@ -22,6 +23,8 @@ export interface Config {
     ignoredPrefixes: string[];
     countSdkPrompts: boolean;
   };
+  /** Additions to the bundled keywords of the classifier, or replacements of them. */
+  classify: ClassifyConfig;
 }
 
 export class ConfigError extends Error {}
@@ -102,6 +105,7 @@ export function parseConfig(raw: unknown, env: NodeJS.ProcessEnv = process.env, 
     "awayThresholdMinutes",
     "pricing",
     "claudeCode",
+    "classify",
   ]);
   const pricing = asObject(top.pricing ?? {}, `${where}: pricing`);
   checkKeys(pricing, `${where}: pricing`, ["fetch"]);
@@ -151,6 +155,7 @@ export function parseConfig(raw: unknown, env: NodeJS.ProcessEnv = process.env, 
       ignoredPrefixes: optStrings(cc.ignoredPrefixes, `${where}: claudeCode.ignoredPrefixes`),
       countSdkPrompts: optBool(cc.countSdkPrompts, `${where}: claudeCode.countSdkPrompts`) ?? false,
     },
+    classify: parseClassifyConfig(top.classify ?? {}, `${where}: classify`),
   };
 }
 
@@ -178,12 +183,12 @@ function parseRule(r: unknown, where: string): PromptRule {
   return { regex: o.regex };
 }
 
-function asObject(v: unknown, where: string): Record<string, unknown> {
+export function asObject(v: unknown, where: string): Record<string, unknown> {
   if (typeof v !== "object" || v === null || Array.isArray(v)) throw new ConfigError(`${where}: expected an object`);
   return v as Record<string, unknown>;
 }
 
-function checkKeys(o: Record<string, unknown>, where: string, allowed: string[]): void {
+export function checkKeys(o: Record<string, unknown>, where: string, allowed: string[]): void {
   for (const k of Object.keys(o)) {
     if (!allowed.includes(k)) throw new ConfigError(`${where}: unknown key ${JSON.stringify(k)}`);
   }
@@ -195,7 +200,7 @@ function optString(v: unknown, where: string): string | undefined {
   return v;
 }
 
-function optBool(v: unknown, where: string): boolean | undefined {
+export function optBool(v: unknown, where: string): boolean | undefined {
   if (v === undefined) return undefined;
   if (typeof v !== "boolean") throw new ConfigError(`${where}: expected true or false`);
   return v;
@@ -207,7 +212,7 @@ function optArray(v: unknown, where: string): unknown[] {
   return v;
 }
 
-function optStrings(v: unknown, where: string): string[] {
+export function optStrings(v: unknown, where: string): string[] {
   return optArray(v, where).map((s, i) => {
     if (typeof s !== "string") throw new ConfigError(`${where}[${i}]: expected a string`);
     return s;

@@ -19,6 +19,8 @@ export interface InterventionEvent extends Base {
   type: "intervention";
   kind: MessageKind;
   category: string;
+  /** The kind of work of the session, from its first prompt. */
+  workType: string;
   /** From the agent's last finished reply in the same session to this message. Null if the agent had not replied. */
   waitMs: number | null;
 }
