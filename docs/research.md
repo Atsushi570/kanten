@@ -70,6 +70,7 @@ Claude Code には公式の OpenTelemetry による計測（環境変数 `CLAUDE
 |---|---|---|
 | `message.content` が配列で、`type: "tool_result"` を含む。`toolUseResult` の欄がある | ツールの結果 | 数えない |
 | `isCompactSummary: true` | コンテキストを圧縮したときの要約 | 数えない |
+| `isSidechain: true` | サブエージェントへの指示。親のエージェントが書いたもの | 数えない |
 | `isMeta: true` | 注意書き、読み込んだスキルの本文、ほかのセッションからの伝言（`origin.kind: "peer"`）など | 数えない |
 | `origin.kind` が `task-notification`（`promptSource: "system"`） | バックグラウンドの作業が終わった通知 | 数えない |
 | `origin.kind` が `peer` | ほかのセッションからの伝言 | 数えない |
@@ -82,7 +83,7 @@ Claude Code には公式の OpenTelemetry による計測（環境変数 `CLAUDE
 
 - `<bash-input>`：人がシェルのコマンドを打った。介入に数える
 - `<command-name>`：人がスラッシュコマンドを打った。介入に数える
-- `<command-message>`・`<local-command-`・`<bash-stdout>`・`Caveat:`・`This session is being continued`・そのほか `<` で始まるタグ：Claude Code が足した文。数えない
+- `<command-message>`・`<local-command-`・`<bash-stdout>`・`Caveat:`・`This session is being continued`・そのほか `<` で始まるタグ：Claude Code が足した文。数えない。`<command-message>` で始まる行は、`claude -p` などで起動時に渡したスラッシュコマンドに多い（`entrypoint` が `sdk-cli`）
 - それ以外：古いバージョンの人のメッセージとして数える
 
 書き出しの一覧は設定で足せるようにする。新しいバージョンで見分けの印が増えたら、作り物のログをテストに足して追いかける。
@@ -167,7 +168,9 @@ Claude Code には公式の OpenTelemetry による計測（環境変数 `CLAUDE
 
 ### 増分の読み込み
 
-ファイルごとに、読み終えたバイト位置、大きさ、更新時刻を状態ファイルに残す。次は続きから読む。ファイルが前より小さくなっていたら、最初から読み直す。出来事には、ファイルの中の位置から作る冪等な ID を付け、何度読んでも重複しないようにする。activity-weaver の収集の作り（収集元ごとに位置を持ち、1 つが失敗してもほかは進む）を引き継ぐ。
+ファイルごとに、読み終えたバイト位置、大きさ、更新時刻を状態ファイルに残す。次は続きから読む。ファイルが前より小さくなっていたら、最初から読み直す。出来事には冪等な ID（行の `uuid`、API の応答は `message.id` と `requestId` の組）を付け、何度読んでも重複しないようにする。待ち時間を測るための「最後の返事の終わりの時刻」も、ファイルごとに状態ファイルに残す。
+
+出来事は UTC の日付ごとのファイルに追記し、新しい出来事があった日だけ日ごとのデータを作り直す。読み方や数え方に関わる設定が変わったら、全部を読み直す。形は [data.md](data.md) に書いた。activity-weaver の収集の作り（収集元ごとに位置を持ち、1 つが失敗してもほかは進む）を引き継ぐ。
 
 ### 出力
 
@@ -203,13 +206,16 @@ JSON で書き、`--config` で場所を渡す。渡さなければ `$XDG_CONFIG
 ```
 src/
   cli.ts              コマンドの入口
+  collect.ts          読み込み・出来事の保存・日ごとのデータの書き出しの流れ（#3）
   config.ts           設定ファイルの読み込みと検証（#3）
+  events.ts           正規化した出来事の型（#3）
   sources/
     claude-code/      Claude Code のログの読み込み（#3）
     codex/            Codex のログの読み込み（#5）
     github/  orca/    追加の収集元（#5）
-  classify/           介入の内訳の分類（#4）
+  classify/           介入の内訳の分類。口は #3、中身は #4
   aggregate/          日ごとの集計（#3）
+  pricing/            価格表の取得と費用の見積もり（#3）
 test/
   fixtures/           作り物のログ
   *.test.ts
@@ -247,5 +253,7 @@ npm のパッケージとして公開するときは、Node は `node_modules` �
 
 - Codex の `cached_input_tokens` が `input_tokens` の内数か（#5 で確かめる）
 - Codex の古いバージョンのログの形（#5）
-- 離席とみなす間隔の上限の初期値（8 時間で始め、#3 で実際の分布を見て決める。分布の数字はコミットしない）
+- Orca の `worktree create --prompt` で子のエージェントに渡した最初の指示は、人が打った文と同じ `origin.kind: "human"`・`typed` で記録される。書き出しが決まっていないので、同梱のルールでは除けない。使う人が設定のルールで足す
+
+離席とみなす間隔の上限の初期値は 8 時間にした。#3 で作者の環境の分布を見たところ、待ち時間は数分のものが大半で、長いほうに裾が伸びていた。8 時間を超えるのは主に夜をまたぐ間隔と推定し、それより短い間隔は、人がほかの仕事をしていてエージェントが待っていた時間として残す。分布の数字はコミットしていない。
 - npm のパッケージとして公開するか

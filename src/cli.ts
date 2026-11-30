@@ -1,22 +1,75 @@
 #!/usr/bin/env node
+import { parseArgs } from "node:util";
 import pkg from "../package.json" with { type: "json" };
+import { collect } from "./collect.ts";
+import { ConfigError, checkDate, defaultConfigPath, loadConfig } from "./config.ts";
 
 const USAGE = `kanten ${pkg.version}
 
 Usage:
-  kanten --help      Show this help
-  kanten --version   Show the version
+  kanten collect [options]   Read new agent logs and write the daily data
+  kanten --help              Show this help
+  kanten --version           Show the version
 
-Commands for collecting and showing data are not implemented yet.
-See docs/research.md for the design.
+Options for collect:
+  --config <path>      Config file (default: ${defaultConfigPath()})
+  --since <YYYY-MM-DD> Skip events before this local date (overrides "since" in the config)
+  --rebuild            Forget what was read before and read every log again
+
+Exit codes: 0 done, 1 a source failed (the rest is still written), 2 bad arguments or config.
+See docs/research.md for the design and docs/data.md for the output.
 `;
 
-const [first] = process.argv.slice(2);
+function fail(msg: string): never {
+  process.stderr.write(`kanten: ${msg}\n`);
+  process.exit(2);
+}
+
+async function runCollect(args: string[]): Promise<number> {
+  let values: { config?: string | undefined; since?: string | undefined; rebuild?: boolean | undefined };
+  try {
+    ({ values } = parseArgs({
+      args,
+      options: { config: { type: "string" }, since: { type: "string" }, rebuild: { type: "boolean" } },
+      strict: true,
+      allowPositionals: false,
+    }));
+  } catch (err) {
+    fail(`${(err as Error).message}\n\n${USAGE}`);
+  }
+
+  let config: ReturnType<typeof loadConfig>;
+  try {
+    config = loadConfig(values.config);
+    if (values.since !== undefined) {
+      checkDate(values.since, "--since");
+      config = { ...config, since: values.since };
+    }
+  } catch (err) {
+    if (err instanceof ConfigError) fail(err.message);
+    throw err;
+  }
+
+  const result = await collect(config, {
+    rebuild: values.rebuild === true,
+    warn: (msg) => process.stderr.write(`kanten: warning: ${msg}\n`),
+  });
+  const range = result.days.length === 0 ? "" : ` (${result.days[0]} to ${result.days.at(-1)})`;
+  process.stdout.write(
+    `read ${result.filesRead} files, ${result.newEvents} new events; wrote ${result.days.length} daily files${range} to ${config.dataDir}\n`,
+  );
+  for (const e of result.errors) process.stderr.write(`kanten: error: ${e}\n`);
+  return result.ok ? 0 : 1;
+}
+
+const [first, ...rest] = process.argv.slice(2);
 
 if (first === undefined || first === "--help" || first === "-h") {
   process.stdout.write(USAGE);
 } else if (first === "--version" || first === "-v") {
   process.stdout.write(`${pkg.version}\n`);
+} else if (first === "collect") {
+  process.exitCode = await runCollect(rest);
 } else {
   process.stderr.write(`kanten: unknown argument: ${first}\n\n${USAGE}`);
   process.exitCode = 2;

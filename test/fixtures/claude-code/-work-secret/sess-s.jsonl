@@ -1,0 +1,2 @@
+{"type":"user","uuid":"x01","sessionId":"sess-s","timestamp":"2026-11-13T17:00:00.000Z","cwd":"/work/secret/app","origin":{"kind":"human"},"promptSource":"typed","message":{"role":"user","content":"Private work"}}
+{"type":"assistant","uuid":"x02","sessionId":"sess-s","timestamp":"2026-11-13T17:00:05.000Z","cwd":"/work/secret/app","requestId":"req_x","message":{"id":"msg_x","model":"claude-sonnet-4-5","stop_reason":"end_turn","content":[{"type":"text"}],"usage":{"input_tokens":999,"output_tokens":999,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}}

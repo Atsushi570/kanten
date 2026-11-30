@@ -2,7 +2,7 @@
 
 Claude Code などのコーディングエージェントに仕事を任せているとき、人がどれだけ割り込んでいるか（介入）と、エージェントが人をどれだけ待っているかを測る。トークンの量と費用の見積もりも並べて出す。エージェントを人の監督なしで長く走らせるための施策が効いているかを、数字で確かめるための道具である。
 
-今は骨組みだけで、データを集める機能はまだ無い。設計は [docs/research.md](docs/research.md) にある。
+今は Claude Code のログから日ごとのデータを作るところまでできている。分類、追加の収集元、画面はこれから作る。設計は [docs/research.md](docs/research.md)、出力の形は [docs/data.md](docs/data.md) にある。
 
 ## 測るもの
 
@@ -30,7 +30,10 @@ Node 24 以上と pnpm が要る。pnpm は Corepack で入れられる（`corep
 ```sh
 pnpm install
 pnpm kanten --help
+pnpm kanten collect --since 2026-11-01
 ```
+
+`collect` は Claude Code のログ（`~/.claude/projects` など）を前回の続きから読み、日ごとのデータを `~/.local/share/kanten/daily/` に書く。最初の 1 回は全部を読むので時間がかかる。設定は `~/.config/kanten/config.json` に書く。項目は [docs/data.md](docs/data.md#設定ファイル)、例は [config.example.json](config.example.json) にある。
 
 ## 開発
 
