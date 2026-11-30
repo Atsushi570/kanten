@@ -499,10 +499,10 @@ test("the plan part shows each window's use and reset, the weekly trend and the 
   const html = renderPage(model);
   for (const text of [
     "プランの利用状況",
-    "Claude Code・週の枠",
+    "Claude Code の週の枠",
     "35%",
     "リセット 12/4（金）06:00",
-    "Codex・5 時間の枠",
+    "Codex の 5 時間の枠",
     "リセット済み",
     "週の枠の使用率の推移",
     "前の月の同じ日まで",
