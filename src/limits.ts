@@ -90,8 +90,8 @@ export function limitsFile(dataDir: string, source: SessionSource, utcDate: stri
 
 /**
  * Append Codex's readings to the files of their UTC days. Every reading is kept, repeats included: a log
- * read later may hold an older reading that falls between two equal ones, and the screen drops repeats
- * when it reads them. A reading whose id is already in its file is not written again.
+ * read later may hold an older reading that falls between two equal ones. A reading whose id is already
+ * in its file is not written again.
  */
 export function appendCodexLimitSamples(dataDir: string, samples: LimitSample[]): void {
   const byDay = new Map<string, LimitSample[]>();
@@ -133,19 +133,14 @@ export function dropLimitSamples(dataDir: string, source: SessionSource): void {
   rmSync(limitsDir(dataDir, source), { recursive: true, force: true });
 }
 
-/**
- * Readings from the UTC day `from` on (all when null), oldest first. A reading that says the same as the
- * one before it from the same source is left out. Lines that cannot be read are skipped.
- */
+/** Readings from the UTC day `from` on (all when null), oldest first. Lines that cannot be read are skipped. */
 export function readLimitSamples(dataDir: string, from: string | null): LimitSample[] {
-  return SOURCES.flatMap((source) => {
-    const all = limitFileNames(dataDir, source)
+  return SOURCES.flatMap((source) =>
+    limitFileNames(dataDir, source)
       .filter((name) => from === null || name.slice(0, 10) >= from)
       .flatMap((name) => readSamples(join(limitsDir(dataDir, source), name)))
-      .filter((s) => s.source === source)
-      .sort((a, b) => a.ts.localeCompare(b.ts) || a.id.localeCompare(b.id));
-    return all.filter((s, i) => i === 0 || !sameWindows(all[i - 1] as LimitSample, s));
-  }).sort((a, b) => a.ts.localeCompare(b.ts));
+      .filter((s) => s.source === source),
+  ).sort((a, b) => a.ts.localeCompare(b.ts) || a.id.localeCompare(b.id));
 }
 
 function limitFileNames(dataDir: string, source: SessionSource): string[] {

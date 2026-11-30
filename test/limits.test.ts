@@ -59,7 +59,7 @@ const ROLLOUT = [
     usage: { input_tokens: 10, output_tokens: 1 },
   }),
   tokenCount("2026-11-13T16:00:05.000Z", limits(10, 30)),
-  // The same values again: not shown twice.
+  // The same values again: kept, so the screen knows they still held then.
   tokenCount("2026-11-13T16:00:06.000Z", limits(10, 30)),
   // Another kind of limit is not Codex's own and is left out.
   tokenCount("2026-11-13T16:00:07.000Z", limits(99, 99, "premium")),
@@ -85,7 +85,7 @@ function codexSetup(overrides: Row = {}) {
   return { root, config };
 }
 
-test("Codex's usage limits are kept with their reset times, once per change", async () => {
+test("Codex's usage limits are kept with their reset times, repeats included", async () => {
   const { config } = codexSetup();
   const result = await collect(config);
   assert.equal(result.ok, true, result.errors.join("\n"));
@@ -96,6 +96,12 @@ test("Codex's usage limits are kept with their reset times, once per change", as
       [
         "codex",
         "2026-11-13T16:00:05.000Z",
+        { usedPercent: 10, resetsAt: "2026-11-13T20:00:00.000Z" },
+        { usedPercent: 30, resetsAt: "2026-11-18T09:00:00.000Z" },
+      ],
+      [
+        "codex",
+        "2026-11-13T16:00:06.000Z",
         { usedPercent: 10, resetsAt: "2026-11-13T20:00:00.000Z" },
         { usedPercent: 30, resetsAt: "2026-11-18T09:00:00.000Z" },
       ],
@@ -118,7 +124,7 @@ test("Codex's usage limits are kept with their reset times, once per change", as
 
   // Reading again adds nothing, and a rebuild writes Codex's readings again without touching Claude Code's.
   await collect(config);
-  assert.equal(readLimitSamples(config.dataDir, null).length, 2);
+  assert.equal(readLimitSamples(config.dataDir, null).length, 3);
   const claude: LimitSample = {
     id: "claude-code:limits:2026-11-13T15:00:00.000Z",
     ts: "2026-11-13T15:00:00.000Z",
@@ -134,7 +140,12 @@ test("Codex's usage limits are kept with their reset times, once per change", as
   assert.equal(readFileSync(claudeFile, "utf8"), `${JSON.stringify(claude)}\n`);
   assert.deepEqual(
     readLimitSamples(config.dataDir, null).map((s) => s.id),
-    [claude.id, "codex:thread-l:limits:2026-11-13T16:00:05.000Z", "codex:thread-l:limits:2026-11-13T16:00:09.000Z"],
+    [
+      claude.id,
+      "codex:thread-l:limits:2026-11-13T16:00:05.000Z",
+      "codex:thread-l:limits:2026-11-13T16:00:06.000Z",
+      "codex:thread-l:limits:2026-11-13T16:00:09.000Z",
+    ],
   );
 });
 
@@ -143,7 +154,7 @@ test("Codex readings are compared across threads in time order, read at once or 
     line("2026-11-13T15:00:00.000Z", "session_meta", { id, cwd: "/work/alpha", source: "cli" }),
     ...rows.map(([ts, five]) => tokenCount(ts, limits(five, 30))),
   ];
-  // A says 10%, B 20%, then A 10% again; B also repeats A's first value, which is not written twice.
+  // A says 10%, B 20%, then A 10% again; B also repeats A's first value. All four are kept in time order.
   const a1 = thread("thread-a", [["2026-11-13T16:00:00.000Z", 10]]);
   const a2: string[] = [tokenCount("2026-11-13T16:02:00.000Z", limits(10, 30))];
   const b = thread("thread-b", [
@@ -163,6 +174,7 @@ test("Codex readings are compared across threads in time order, read at once or 
   };
   const expected = [
     ["2026-11-13T16:00:00.000Z", 10],
+    ["2026-11-13T16:00:30.000Z", 10],
     ["2026-11-13T16:01:00.000Z", 20],
     ["2026-11-13T16:02:00.000Z", 10],
   ];
@@ -192,6 +204,41 @@ test("Codex readings are compared across threads in time order, read at once or 
       ["2026-11-13T12:00:00.000Z", 10],
     ],
   );
+});
+
+test("a value that holds for hours shows when it was last read, on the line and in the day's table", () => {
+  const w = (used: number) => ({ usedPercent: used, resetsAt: "2026-12-03T00:00:00.000Z" });
+  const s = (ts: string, used: number): LimitSample => ({
+    id: `codex:t:limits:${ts}`,
+    ts,
+    source: "codex",
+    fiveHour: null,
+    sevenDay: w(used),
+  });
+  const model = buildModel({
+    load: { days: new Map(), problems: [] },
+    today: "2026-11-30",
+    range: 14,
+    initiatives: [],
+    kpi: KPI,
+    limits: [
+      s("2026-11-29T10:00:00.000Z", 10),
+      s("2026-11-29T18:00:00.000Z", 10),
+      s("2026-11-30T06:00:00.000Z", 10),
+      s("2026-11-30T12:00:00.000Z", 10),
+    ],
+    timezone: "UTC",
+    now: "2026-11-30T13:00:00.000Z",
+  });
+  const codex = model.plan.sources[0];
+  assert.equal(codex?.sevenDay?.at, "2026-11-30T12:00:00.000Z");
+  assert.deepEqual(model.plan.weeklyByDay.at(-1), { date: "2026-11-30", bySource: { codex: 10 } });
+  // The window started on 11/26 00:00 (day 9 of the range): 0 there, then the first and last reading of the run.
+  assert.deepEqual(codex?.weekly[0]?.points, [
+    { x: 9, usedPercent: 0 },
+    { x: 12 + 10 / 24, usedPercent: 10 },
+    { x: 13.5, usedPercent: 10 },
+  ]);
 });
 
 function statuslineSetup(configBody: Row | string) {

@@ -540,6 +540,16 @@ const SOURCE_ORDER: SessionSource[] = ["claude-code", "codex"];
 /** Readings of one window can differ by a few seconds in their reset time; farther apart, they are two windows. */
 const SAME_WINDOW_MS = 10 * 60_000;
 
+/**
+ * Leave out the points inside a run of the same value: the line is the same without them. The first and
+ * the last point of each run stay, so the line still reaches the last reading.
+ */
+function thin(points: LimitSegment["points"]): LimitSegment["points"] {
+  return points.filter(
+    (p, i) => p.usedPercent !== points[i - 1]?.usedPercent || p.usedPercent !== points[i + 1]?.usedPercent,
+  );
+}
+
 function planUsage(
   days: Map<string, DailyFile>,
   dates: string[],
@@ -588,7 +598,7 @@ function planUsage(
         source,
         fiveHour: current("fiveHour"),
         sevenDay: current("sevenDay"),
-        weekly: weekly.filter((seg) => seg.points.length > 0),
+        weekly: weekly.filter((seg) => seg.points.length > 0).map((seg) => ({ ...seg, points: thin(seg.points) })),
       },
     ];
   });

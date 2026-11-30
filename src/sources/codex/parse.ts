@@ -170,7 +170,7 @@ export class CodexParser {
     }
   }
 
-  /** The plan's usage limits of every token count. Repeats are kept; the screen drops them in time order. */
+  /** The plan's usage limits of every token count, repeats included. */
   #limits(rateLimits: unknown, base: SessionBase): KantenEvent[] | null {
     const windows = codexLimits(rateLimits);
     if (windows === null) return null;
