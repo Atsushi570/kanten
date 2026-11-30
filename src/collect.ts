@@ -73,8 +73,6 @@ export async function collect(config: Config, opts: CollectOptions = {}): Promis
   const read = await readClaudeCode({
     projectsDirs: cc.projectsDirs,
     files: state.sources["claude-code"].files,
-    // Fourteen hours covers the furthest time zone from UTC.
-    skipBeforeMs: since === null ? null : Date.parse(`${since}T00:00:00Z`) - 14 * 3600_000,
     injectedPrompts: [...(cc.useDefaultInjectedPrompts ? DEFAULT_INJECTED_PROMPTS : []), ...cc.injectedPrompts],
     ignoredPrefixes: cc.ignoredPrefixes,
     countSdkPrompts: cc.countSdkPrompts,

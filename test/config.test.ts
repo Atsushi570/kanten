@@ -19,6 +19,7 @@ test("mistakes in the config are reported, not ignored", () => {
   assert.throws(() => parseConfig({ timezon: "UTC" }, env), ConfigError);
   assert.throws(() => parseConfig({ timezone: "Mars/Olympus" }, env), /unknown time zone/);
   assert.throws(() => parseConfig({ since: "13/11/2026" }, env), /YYYY-MM-DD/);
+  assert.throws(() => parseConfig({ since: "2026-02-30" }, env), /YYYY-MM-DD/);
   assert.throws(() => parseConfig({ awayThresholdMinutes: 0 }, env), /positive/);
   assert.throws(() => parseConfig({ claudeCode: { injectedPrompts: [{ regex: "(" }] } }, env), /invalid regex/);
   assert.throws(() => parseConfig({ pricing: { fetch: "no" } }, env), /true or false/);

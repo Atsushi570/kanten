@@ -1,5 +1,15 @@
 import assert from "node:assert/strict";
-import { appendFileSync, cpSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  appendFileSync,
+  chmodSync,
+  cpSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -171,10 +181,33 @@ test("a file that shrank is read again without counting anything twice", async (
   assert.deepEqual(dailyFiles(config), before);
 });
 
-test("--since drops earlier days", async () => {
-  const { config } = setup({ since: "2026-11-14" });
+test("--since drops earlier days, judged by the events and not by the file's modification time", async () => {
+  const { logs, config } = setup({ since: "2026-11-14" });
+  const old = new Date("2026-01-01T00:00:00Z");
+  utimesSync(join(logs, ALPHA), old, old);
   const result = await collect(config);
   assert.deepEqual(result.days, ["2026-11-14"]);
+  assert.equal(daily(config, "2026-11-14").totals.interventions, 1);
+});
+
+test("a subdirectory that cannot be read fails the run; the files beside it are still read", {
+  skip: process.getuid?.() === 0 && "root can read anything",
+}, async () => {
+  const { logs, config } = setup();
+  // Many locked directories, so that the walk meets one before the readable ones whatever order readdir uses.
+  const locked = Array.from({ length: 20 }, (_, i) => join(logs, `-work-locked-${i}`));
+  for (const dir of locked) {
+    mkdirSync(dir);
+    chmodSync(dir, 0o000);
+  }
+  try {
+    const result = await collect(config);
+    assert.equal(result.ok, false);
+    assert.equal(result.errors.length, 20);
+    assert.deepEqual(result.days, ["2026-11-13", "2026-11-14"]);
+  } finally {
+    for (const dir of locked) chmodSync(dir, 0o755);
+  }
 });
 
 test("changing a setting that affects counting rebuilds from scratch", async () => {
@@ -245,40 +278,42 @@ test("a message right after an interruption has no wait, even if a reply finishe
   assert.deepEqual(t.wait, { count: 0, medianMs: null, p90Ms: null, away: 0, noPriorReply: 1 });
 });
 
-test("a parent response read after its subagent copy, across midnight, is counted once", async () => {
-  const response = (uuid: string, ts: string, requestId: string, sidechain: boolean) =>
-    JSON.stringify({
-      type: "assistant",
-      uuid,
-      sessionId: "sess-m",
-      cwd: "/work/gamma",
-      timestamp: ts,
-      isSidechain: sidechain,
-      requestId,
-      message: { id: "msg_m", model: "claude-sonnet-4-5", stop_reason: "end_turn", usage: { input_tokens: 10 } },
-    });
-  const copy = `${response("m1", "2026-11-20T23:59:59.000Z", "req_copy", true)}\n`;
-  const parent = `${response("m2", "2026-11-21T00:00:01.000Z", "req_parent", false)}\n`;
-  const responsesOn = (config: Config) =>
-    readdirSync(join(config.dataDir, "daily"))
-      .map((f) => [f, (JSON.parse(readFileSync(join(config.dataDir, "daily", f), "utf8")) as Daily).totals])
-      .filter(([f]) => String(f) >= "2026-11-20")
-      .map(([f, t]) => [f, (t as Daily["totals"]).apiResponses]);
+for (const sameRequest of [false, true]) {
+  test(`a parent response read after its subagent copy, across midnight, is counted once (same requestId: ${sameRequest})`, async () => {
+    const response = (uuid: string, ts: string, requestId: string, sidechain: boolean) =>
+      JSON.stringify({
+        type: "assistant",
+        uuid,
+        sessionId: "sess-m",
+        cwd: "/work/gamma",
+        timestamp: ts,
+        isSidechain: sidechain,
+        requestId,
+        message: { id: "msg_m", model: "claude-sonnet-4-5", stop_reason: "end_turn", usage: { input_tokens: 10 } },
+      });
+    const copy = `${response("m1", "2026-11-20T23:59:59.000Z", sameRequest ? "req_parent" : "req_copy", true)}\n`;
+    const parent = `${response("m2", "2026-11-21T00:00:01.000Z", "req_parent", false)}\n`;
+    const responsesOn = (config: Config) =>
+      readdirSync(join(config.dataDir, "daily"))
+        .map((f) => [f, (JSON.parse(readFileSync(join(config.dataDir, "daily", f), "utf8")) as Daily).totals])
+        .filter(([f]) => String(f) >= "2026-11-20")
+        .map(([f, t]) => [f, (t as Daily["totals"]).apiResponses]);
 
-  const inc = setup({ timezone: "UTC" });
-  const file = join(inc.logs, "-work-beta/midnight.jsonl");
-  writeFileSync(file, copy);
-  await collect(inc.config);
-  appendFileSync(file, parent);
-  await collect(inc.config);
+    const inc = setup({ timezone: "UTC" });
+    const file = join(inc.logs, "-work-beta/midnight.jsonl");
+    writeFileSync(file, copy);
+    await collect(inc.config);
+    appendFileSync(file, parent);
+    await collect(inc.config);
 
-  const once = setup({ timezone: "UTC" });
-  writeFileSync(join(once.logs, "-work-beta/midnight.jsonl"), copy + parent);
-  await collect(once.config);
+    const once = setup({ timezone: "UTC" });
+    writeFileSync(join(once.logs, "-work-beta/midnight.jsonl"), copy + parent);
+    await collect(once.config);
 
-  assert.deepEqual(responsesOn(inc.config), [
-    ["2026-11-20.json", 0],
-    ["2026-11-21.json", 1],
-  ]);
-  assert.deepEqual(dailyFiles(inc.config), dailyFiles(once.config));
-});
+    assert.deepEqual(responsesOn(inc.config), [
+      ["2026-11-20.json", 0],
+      ["2026-11-21.json", 1],
+    ]);
+    assert.deepEqual(dailyFiles(inc.config), dailyFiles(once.config));
+  });
+}

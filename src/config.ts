@@ -155,7 +155,9 @@ export function parseConfig(raw: unknown, env: NodeJS.ProcessEnv = process.env, 
 }
 
 export function checkDate(s: string, where: string): void {
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(s) || Number.isNaN(Date.parse(`${s}T00:00:00Z`))) {
+  // Date.parse rolls 2026-02-30 over to March, so the date must read the same after the round trip.
+  const parsed = Date.parse(`${s}T00:00:00Z`);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(s) || Number.isNaN(parsed) || new Date(parsed).toISOString().slice(0, 10) !== s) {
     throw new ConfigError(`${where}: expected YYYY-MM-DD, got ${JSON.stringify(s)}`);
   }
 }

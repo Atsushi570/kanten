@@ -1,4 +1,4 @@
-import { closeSync, openSync, readdirSync, readSync, statSync } from "node:fs";
+import { closeSync, type Dirent, openSync, readdirSync, readSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
 import type { KantenEvent } from "../../events.ts";
 import { type ParseOptions, type ParseState, RowParser } from "./parse.ts";
@@ -24,8 +24,6 @@ export interface ReadOptions extends ParseOptions {
   projectsDirs: string[];
   /** Previous positions, keyed by absolute path. */
   files: Record<string, FileState>;
-  /** Files last modified before this time are not opened. */
-  skipBeforeMs: number | null;
   keep: (e: KantenEvent) => boolean;
 }
 
@@ -49,7 +47,7 @@ export async function readClaudeCode(opts: ReadOptions): Promise<ReadResult> {
   for (const dir of opts.projectsDirs) {
     try {
       if (!statSync(dir).isDirectory()) throw new Error("not a directory");
-      for (const file of walk(dir)) found.push({ dir, file });
+      for (const file of walk(dir, result.errors)) found.push({ dir, file });
     } catch (err) {
       const code = (err as NodeJS.ErrnoException).code;
       result.errors.push(code === "ENOENT" ? `log directory not found: ${dir}` : `${dir}: ${(err as Error).message}`);
@@ -66,10 +64,18 @@ export async function readClaudeCode(opts: ReadOptions): Promise<ReadResult> {
   return result;
 }
 
-function* walk(dir: string): Generator<string> {
-  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+/** A subdirectory that cannot be listed is recorded in `errors`; its siblings are still walked. */
+function* walk(dir: string, errors: string[]): Generator<string> {
+  let entries: Dirent[];
+  try {
+    entries = readdirSync(dir, { withFileTypes: true });
+  } catch (err) {
+    errors.push(`${dir}: ${(err as Error).message}`);
+    return;
+  }
+  for (const entry of entries) {
     const p = join(dir, entry.name);
-    if (entry.isDirectory()) yield* walk(p);
+    if (entry.isDirectory()) yield* walk(p, errors);
     else if (entry.isFile() && entry.name.endsWith(".jsonl")) yield p;
   }
 }
@@ -78,7 +84,6 @@ async function readFile(dir: string, file: string, opts: ReadOptions, result: Re
   const st = statSync(file);
   let prev = result.files[file];
   if (prev && prev.offset === st.size && prev.mtimeMs === st.mtimeMs) return;
-  if (opts.skipBeforeMs !== null && st.mtimeMs < opts.skipBeforeMs) return;
   if (prev && st.size < prev.offset) prev = undefined;
 
   const start = prev?.offset ?? 0;

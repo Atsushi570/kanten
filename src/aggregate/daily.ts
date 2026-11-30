@@ -138,10 +138,18 @@ export function aggregateDay(date: string, events: KantenEvent[], opts: Aggregat
  */
 export function dedupe(events: KantenEvent[]): KantenEvent[] {
   const byId = new Map<string, KantenEvent>();
-  for (const e of events) if (!byId.has(e.id)) byId.set(e.id, e);
+  for (const e of events) {
+    const kept = byId.get(e.id);
+    // Whatever order the rows were read in, the parent's row wins over a subagent's copy.
+    if (!kept || (isSidechainResponse(kept) && e.type === "response" && !e.sidechain)) byId.set(e.id, e);
+  }
   const mainMessages = new Set<string>();
   for (const e of byId.values()) if (e.type === "response" && !e.sidechain) mainMessages.add(e.messageId);
   return [...byId.values()].filter((e) => !(e.type === "response" && e.sidechain && mainMessages.has(e.messageId)));
+}
+
+function isSidechainResponse(e: KantenEvent): boolean {
+  return e.type === "response" && e.sidechain;
 }
 
 class Builder {
