@@ -3,6 +3,8 @@
  * Every event has an id that stays the same however often the log is read, so duplicates can be dropped.
  */
 
+import type { LimitWindows } from "./limits.ts";
+
 export type MessageKind = "message" | "command" | "shell";
 
 /** The log a session event came from. Events written before Codex was added have no source: they are Claude Code's. */
@@ -64,7 +66,21 @@ export interface TurnEvent extends Base {
   durationMs: number;
 }
 
-export type KantenEvent = InterventionEvent | InjectedEvent | InterruptEvent | ResponseEvent | TurnEvent;
+/**
+ * A reading of the plan's usage limits from a Codex log, written when it differs from the last one of
+ * the thread. `collect` keeps these in `limits/`, not with the other events.
+ */
+export interface RateLimitsEvent extends Base, LimitWindows {
+  type: "rate-limits";
+}
+
+export type KantenEvent =
+  | InterventionEvent
+  | InjectedEvent
+  | InterruptEvent
+  | ResponseEvent
+  | TurnEvent
+  | RateLimitsEvent;
 
 /**
  * Outcomes from the optional sources (GitHub, Orca). They are not tied to a session or a working

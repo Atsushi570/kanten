@@ -3,13 +3,15 @@
  * Write made-up daily files and a config that points at them, to look at the screen without real logs.
  * Every value comes from a seeded random generator; nothing is read from the machine.
  *
- *   node scripts/demo-data.ts <dir> [--end YYYY-MM-DD] [--days 56] [--no-outcomes]
+ *   node scripts/demo-data.ts <dir> [--end YYYY-MM-DD] [--days 56] [--no-outcomes] [--no-limits]
  *   node src/cli.ts serve --config <dir>/config.json
  */
-import { mkdirSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { DAILY_SCHEMA_VERSION, type Metrics } from "../src/aggregate/daily.ts";
+import type { SessionSource } from "../src/events.ts";
+import { type LimitSample, limitsFile, WINDOW_MS } from "../src/limits.ts";
 import { addDays } from "../src/time.ts";
 import type { DailyFile } from "../src/web/model.ts";
 
@@ -18,12 +20,15 @@ const { values, positionals } = parseArgs({
     end: { type: "string" },
     days: { type: "string", default: "56" },
     "no-outcomes": { type: "boolean", default: false },
+    "no-limits": { type: "boolean", default: false },
   },
   allowPositionals: true,
 });
 const dir = positionals[0];
 if (dir === undefined) {
-  process.stderr.write("usage: node scripts/demo-data.ts <dir> [--end YYYY-MM-DD] [--days 56] [--no-outcomes]\n");
+  process.stderr.write(
+    "usage: node scripts/demo-data.ts <dir> [--end YYYY-MM-DD] [--days 56] [--no-outcomes] [--no-limits]\n",
+  );
   process.exit(2);
 }
 const end = values.end ?? new Date().toISOString().slice(0, 10);
@@ -168,6 +173,46 @@ for (let date = start; date <= end; date = addDays(date, 1)) {
     };
   }
   writeFileSync(join(dir, "daily", `${date}.json`), `${JSON.stringify(daily, null, 2)}\n`);
+}
+
+/**
+ * Readings of the plans' usage limits, about every 40 minutes: each window fills up with
+ * use and starts again from 0 when it resets. The two sources reset on different days.
+ */
+function writeLimits(source: SessionSource, firstReset: number, perHour: { week: number; fiveHour: number }) {
+  const until = Math.min(Date.now(), Date.parse(`${end}T23:59:59Z`));
+  let weekReset = firstReset;
+  let fiveReset = 0;
+  let week = 0;
+  let five = 0;
+  mkdirSync(join(dir, "limits", source), { recursive: true });
+  for (let t = Date.parse(`${start}T00:00:00Z`); t <= until; t += 20 * 60_000) {
+    while (t >= weekReset) {
+      weekReset += WINDOW_MS.sevenDay;
+      week = 0;
+    }
+    if (t >= fiveReset) {
+      fiveReset = t + WINDOW_MS.fiveHour;
+      five = 0;
+    }
+    if (rand() < 0.5) continue;
+    week = Math.min(100, week + perHour.week * (0.3 + rand()));
+    five = Math.min(100, five + perHour.fiveHour * (0.3 + rand()));
+    const ts = new Date(t).toISOString();
+    const sample: LimitSample = {
+      id: `${source}:limits:${ts}`,
+      ts,
+      source,
+      fiveHour: { usedPercent: Math.round(five), resetsAt: new Date(fiveReset).toISOString() },
+      sevenDay: { usedPercent: Math.round(week), resetsAt: new Date(weekReset).toISOString() },
+    };
+    appendFileSync(limitsFile(dir, source, ts.slice(0, 10)), `${JSON.stringify(sample)}\n`);
+  }
+}
+if (!values["no-limits"]) {
+  const startMs = Date.parse(`${start}T00:00:00Z`);
+  writeLimits("claude-code", startMs + 2.4 * 86_400_000, { week: 0.5, fiveHour: 4 });
+  writeLimits("codex", startMs + 4.7 * 86_400_000, { week: 0.25, fiveHour: 2.5 });
 }
 
 writeFileSync(

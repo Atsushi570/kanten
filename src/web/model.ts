@@ -2,7 +2,9 @@ import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { DAILY_SCHEMA_VERSION, type Daily, type Metrics } from "../aggregate/daily.ts";
 import { checkDate, type Initiative } from "../config.ts";
-import { addDays } from "../time.ts";
+import type { SessionSource } from "../events.ts";
+import { type LimitSample, WINDOW_MS } from "../limits.ts";
+import { addDays, localDateHour } from "../time.ts";
 
 /**
  * Outcomes as the optional collectors (GitHub, Orca) write them into the daily file. The screen only reads the
@@ -166,6 +168,14 @@ export interface TrendPoint {
   avg: WindowStats;
 }
 
+/** Tokens split as the plan screen shows them. `cache` is cache writes and cache reads together. */
+export interface TokenKinds {
+  input: number;
+  output: number;
+  cache: number;
+  total: number;
+}
+
 export interface DayBar {
   date: string;
   /** Fewer interventions than `lowDayInterventions`. */
@@ -173,6 +183,7 @@ export interface DayBar {
   byCategory: Record<string, number>;
   interventions: number;
   tokens: number;
+  tokenKinds: TokenKinds;
   costUsd: number;
   unpricedResponses: number;
   outcomes: number | null;
@@ -206,6 +217,47 @@ export interface OutcomeTotals {
   automationRunsCompleted: number | null;
 }
 
+/** The last reading of one window of a plan's usage limit. */
+export interface CurrentLimit {
+  usedPercent: number;
+  resetsAt: string;
+  /** When it was read. */
+  at: string;
+  /** The window has reset since it was read, so the reading no longer holds. */
+  reset: boolean;
+}
+
+/** One weekly window: its readings from start to reset, at their places on the date axis. */
+export interface LimitSegment {
+  resetsAt: string;
+  /** `x` counts days from the start of the range: 2.5 is noon of the third day. */
+  points: { x: number; usedPercent: number }[];
+}
+
+export interface SourceLimits {
+  source: SessionSource;
+  fiveHour: CurrentLimit | null;
+  sevenDay: CurrentLimit | null;
+  weekly: LimitSegment[];
+}
+
+export interface PlanUsage {
+  /** Sources with at least one reading, Claude Code first. */
+  sources: SourceLimits[];
+  /** The last reading of the weekly window on each day of the range, by source. */
+  weeklyByDay: { date: string; bySource: Partial<Record<SessionSource, number>> }[];
+  /** Tokens of this month up to today, and of the month before up to the same day. */
+  month: { current: MonthTokens; previous: MonthTokens };
+}
+
+export interface MonthTokens {
+  from: string;
+  to: string;
+  tokens: TokenKinds;
+  /** Days in the span with a daily file. */
+  daysWithData: number;
+}
+
 export interface Model {
   today: string;
   range: { from: string; to: string; days: RangeChoice };
@@ -231,6 +283,9 @@ export interface Model {
     outcomes: number | null;
   };
   initiatives: Initiative[];
+  /** False when the cost estimate is turned off: no cost is shown. */
+  cost: boolean;
+  plan: PlanUsage;
   problems: string[];
 }
 
@@ -257,11 +312,22 @@ export const WINDOW_DAYS = 7;
 
 /**
  * The first date the screen needs for a range: the range itself with the 6 days before it for the moving
- * averages, and the two weeks of the headline.
+ * averages, the two weeks of the headline, and the month before this one for the tokens of the month.
  */
 export function firstDateNeeded(today: string, range: RangeChoice): string | null {
   if (range === "all") return null;
-  return addDays(today, -Math.max(range + WINDOW_DAYS - 1, 2 * WINDOW_DAYS) + 1);
+  const forRange = addDays(today, -Math.max(range + WINDOW_DAYS - 1, 2 * WINDOW_DAYS) + 1);
+  const monthBefore = previousMonthSpan(today).from;
+  return [forRange, monthBefore].sort()[0] as string;
+}
+
+/** From the first of the month before to the same day of it, or its last day when it is shorter. */
+export function previousMonthSpan(today: string): { from: string; to: string } {
+  const [y, m, d] = today.split("-").map(Number) as [number, number, number];
+  const first = new Date(Date.UTC(y, m - 2, 1));
+  const lastDay = new Date(Date.UTC(y, m - 1, 0)).getUTCDate();
+  const from = first.toISOString().slice(0, 10);
+  return { from, to: addDays(from, Math.min(d, lastDay) - 1) };
 }
 
 export function buildModel(input: {
@@ -270,6 +336,14 @@ export function buildModel(input: {
   range: RangeChoice;
   initiatives: Initiative[];
   kpi: KpiOptions;
+  /** Readings of the plans' usage limits. */
+  limits?: LimitSample[];
+  /** The time zone of the date axis and of the times shown. */
+  timezone?: string;
+  /** ISO 8601. Decides whether a window has reset. Defaults to the end of `today` in UTC. */
+  now?: string;
+  /** Show the cost estimate. On by default. */
+  cost?: boolean;
 }): Model {
   const { load, today, range, kpi } = input;
   // Files dated after today (a clock set back, a copied data directory) are not shown and must not decide anything.
@@ -297,6 +371,7 @@ export function buildModel(input: {
       byCategory: { ...(d?.totals.byCategory ?? {}) },
       interventions: d?.totals.interventions ?? 0,
       tokens: d?.totals.tokens.total ?? 0,
+      tokenKinds: tokenKinds(d),
       costUsd: d?.totals.costUsd ?? 0,
       unpricedResponses: d?.totals.unpricedResponses ?? 0,
       outcomes: hasOutcomes ? outcomeOf(d) : null,
@@ -403,7 +478,7 @@ export function buildModel(input: {
     today,
     range: { from, to: today, days: range },
     lastDataDate,
-    timezone: lastDataDate === null ? null : (days.get(lastDataDate)?.timezone ?? null),
+    timezone: input.timezone ?? (lastDataDate === null ? null : (days.get(lastDataDate)?.timezone ?? null)),
     headline: headline(days, today, kpi, hasOutcomes, outcomeOf),
     kpi,
     categories,
@@ -432,7 +507,113 @@ export function buildModel(input: {
       outcomes: totalOutcomes,
     },
     initiatives: input.initiatives.filter((i) => i.date >= from && i.date <= today),
+    cost: input.cost ?? true,
+    plan: planUsage(days, dates, today, input.limits ?? [], input.timezone ?? "UTC", input.now ?? `${today}T23:59:59Z`),
     problems: load.problems,
+  };
+}
+
+function tokenKinds(d: DailyFile | undefined): TokenKinds {
+  const t = d?.totals.tokens;
+  if (!t) return { input: 0, output: 0, cache: 0, total: 0 };
+  const cache = num(t.cacheCreation5m) + num(t.cacheCreation1h) + num(t.cacheRead);
+  return { input: num(t.input), output: num(t.output), cache, total: num(t.total) };
+}
+
+function monthTokens(days: Map<string, DailyFile>, span: { from: string; to: string }): MonthTokens {
+  const tokens: TokenKinds = { input: 0, output: 0, cache: 0, total: 0 };
+  let daysWithData = 0;
+  for (const date of datesBetween(span.from, span.to)) {
+    const d = days.get(date);
+    if (!d) continue;
+    daysWithData++;
+    const k = tokenKinds(d);
+    tokens.input += k.input;
+    tokens.output += k.output;
+    tokens.cache += k.cache;
+    tokens.total += k.total;
+  }
+  return { ...span, tokens, daysWithData };
+}
+
+const SOURCE_ORDER: SessionSource[] = ["claude-code", "codex"];
+/** Readings of one window can differ by a few seconds in their reset time; farther apart, they are two windows. */
+const SAME_WINDOW_MS = 10 * 60_000;
+
+/**
+ * Leave out the points inside a run of the same value: the line is the same without them. The first and
+ * the last point of each run stay, so the line still reaches the last reading.
+ */
+function thin(points: LimitSegment["points"]): LimitSegment["points"] {
+  return points.filter(
+    (p, i) => p.usedPercent !== points[i - 1]?.usedPercent || p.usedPercent !== points[i + 1]?.usedPercent,
+  );
+}
+
+function planUsage(
+  days: Map<string, DailyFile>,
+  dates: string[],
+  today: string,
+  samples: LimitSample[],
+  timezone: string,
+  now: string,
+): PlanUsage {
+  const index = new Map(dates.map((d, i) => [d, i]));
+  /** Where a time falls on the date axis, or null outside the range. */
+  const xOf = (ts: string): number | null => {
+    const l = localDateHour(ts, timezone);
+    const i = index.get(l.date);
+    return i === undefined ? null : i + (l.hour + l.minute / 60) / 24;
+  };
+  const nowMs = Date.parse(now);
+  const sorted = samples.filter((s) => s.ts <= now).sort((a, b) => a.ts.localeCompare(b.ts));
+  const sources = SOURCE_ORDER.flatMap((source): SourceLimits[] => {
+    const own = sorted.filter((s) => s.source === source);
+    if (own.length === 0) return [];
+    const current = (key: "fiveHour" | "sevenDay"): CurrentLimit | null => {
+      const last = own.filter((s) => s[key] !== null).at(-1);
+      const w = last?.[key];
+      if (!last || !w) return null;
+      return { ...w, at: last.ts, reset: Date.parse(w.resetsAt) <= nowMs };
+    };
+    const weekly: LimitSegment[] = [];
+    for (const s of own) {
+      const w = s.sevenDay;
+      if (w === null) continue;
+      let seg = weekly.at(-1);
+      if (!seg || Math.abs(Date.parse(w.resetsAt) - Date.parse(seg.resetsAt)) > SAME_WINDOW_MS) {
+        seg = { resetsAt: w.resetsAt, points: [] };
+        weekly.push(seg);
+        // The window starts empty: the line rises from 0 at its start, when that is in the range.
+        const start = new Date(Date.parse(w.resetsAt) - WINDOW_MS.sevenDay).toISOString();
+        const x0 = xOf(start);
+        if (x0 !== null && start <= s.ts) seg.points.push({ x: x0, usedPercent: 0 });
+      }
+      seg.resetsAt = w.resetsAt;
+      const x = xOf(s.ts);
+      if (x !== null) seg.points.push({ x, usedPercent: w.usedPercent });
+    }
+    return [
+      {
+        source,
+        fiveHour: current("fiveHour"),
+        sevenDay: current("sevenDay"),
+        weekly: weekly.filter((seg) => seg.points.length > 0).map((seg) => ({ ...seg, points: thin(seg.points) })),
+      },
+    ];
+  });
+  const lastOfDay = new Map<string, Partial<Record<SessionSource, number>>>();
+  for (const s of sorted) {
+    if (s.sevenDay === null) continue;
+    const date = localDateHour(s.ts, timezone).date;
+    lastOfDay.set(date, { ...lastOfDay.get(date), [s.source]: s.sevenDay.usedPercent });
+  }
+  const weeklyByDay = dates.map((date) => ({ date, bySource: lastOfDay.get(date) ?? {} }));
+  const currentSpan = { from: `${today.slice(0, 8)}01`, to: today };
+  return {
+    sources,
+    weeklyByDay,
+    month: { current: monthTokens(days, currentSpan), previous: monthTokens(days, previousMonthSpan(today)) },
   };
 }
 

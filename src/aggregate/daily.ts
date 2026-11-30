@@ -54,7 +54,8 @@ export interface Daily {
   schemaVersion: number;
   date: string;
   timezone: string;
-  pricingSource: PricingSource;
+  /** Null when the cost estimate is turned off (`pricing.enabled: false`); every cost is then 0. */
+  pricingSource: PricingSource | null;
   totals: Metrics;
   /** Keyed by working directory. */
   projects: Record<string, Metrics>;
@@ -86,7 +87,8 @@ export type OutcomeSource = keyof Outcomes;
 export interface AggregateOptions {
   timezone: string;
   awayThresholdMinutes: number;
-  pricing: Pricing;
+  /** Null when the cost estimate is turned off. */
+  pricing: Pricing | null;
   isExcluded: (project: string) => boolean;
   /** Outcome sources that are enabled. Their section is written even on a day with nothing in it. */
   outcomeSources?: OutcomeSource[];
@@ -142,11 +144,11 @@ export function aggregateDay(
         }
         break;
       case "response": {
-        const cost = costOf(opts.pricing.table, e.model, e.usage, e.speed);
+        const cost = opts.pricing === null ? 0 : costOf(opts.pricing.table, e.model, e.usage, e.speed);
         for (const b of targets) b.response(e, cost);
         let mm = models.get(e.model);
         if (!mm) {
-          mm = { apiResponses: 0, tokens: emptyTokens(), costUsd: 0, priced: cost !== null };
+          mm = { apiResponses: 0, tokens: emptyTokens(), costUsd: 0, priced: opts.pricing !== null && cost !== null };
           models.set(e.model, mm);
         }
         mm.apiResponses++;
@@ -163,7 +165,7 @@ export function aggregateDay(
     schemaVersion: DAILY_SCHEMA_VERSION,
     date,
     timezone: opts.timezone,
-    pricingSource: opts.pricing.source,
+    pricingSource: opts.pricing?.source ?? null,
     totals: totals.finish(),
     projects: finishAll(projects),
     sources: finishAll(sources),

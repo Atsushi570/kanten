@@ -3,6 +3,7 @@ import { parseArgs } from "node:util";
 import pkg from "../package.json" with { type: "json" };
 import { collect } from "./collect.ts";
 import { type Config, ConfigError, checkDate, defaultConfigPath, loadConfig } from "./config.ts";
+import { statuslineRecord } from "./statusline.ts";
 import { createWebServer } from "./web/server.ts";
 
 const USAGE = `kanten ${pkg.version}
@@ -10,6 +11,9 @@ const USAGE = `kanten ${pkg.version}
 Usage:
   kanten collect [options]   Read new agent logs and write the daily data
   kanten serve [options]     Serve the screen that shows the daily data
+  kanten statusline-record [options] [-- <command> [args...]]
+                             Keep the plan's usage limits from Claude Code's status line input,
+                             then run <command> with the same input and print what it prints
   kanten --help              Show this help
   kanten --version           Show the version
 
@@ -22,6 +26,9 @@ Options for serve:
   --config <path>      Config file (default: ${defaultConfigPath()})
   --host <address>     Address to listen on (overrides "web.host"; default 127.0.0.1)
   --port <number>      Port to listen on (overrides "web.port"; default 8787)
+
+Options for statusline-record:
+  --config <path>      Config file (default: ${defaultConfigPath()})
 
 Exit codes: 0 done, 1 a source failed (the rest is still written), 2 bad arguments or config.
 See docs/research.md for the design and docs/data.md for the output.
@@ -105,6 +112,7 @@ async function runServe(args: string[]): Promise<number> {
     timezone: config.timezone,
     initiatives: config.initiatives,
     kpi: { lateNightHours: config.web.lateNightHours, lowDayInterventions: config.web.lowDayInterventions },
+    cost: config.pricing.enabled,
   });
   return await new Promise<number>((resolve) => {
     server.once("error", (err) => {
@@ -123,6 +131,33 @@ async function runServe(args: string[]): Promise<number> {
   });
 }
 
+async function runStatuslineRecord(args: string[]): Promise<number> {
+  let values: { config?: string | undefined };
+  let positionals: string[];
+  try {
+    ({ values, positionals } = parseArgs({
+      args,
+      options: { config: { type: "string" } },
+      strict: true,
+      allowPositionals: true,
+    }));
+  } catch (err) {
+    fail(`${(err as Error).message}\n\n${USAGE}`);
+  }
+  const warn = (msg: string) => process.stderr.write(`kanten: warning: ${msg}\n`);
+  // A broken config must not blank the status line: the command still runs, only the reading is lost.
+  let dataDir: string | null = null;
+  try {
+    dataDir = loadConfig(values.config).dataDir;
+  } catch (err) {
+    if (!(err instanceof ConfigError)) throw err;
+    warn(err.message);
+  }
+  const chunks: Buffer[] = [];
+  for await (const chunk of process.stdin) chunks.push(chunk as Buffer);
+  return await statuslineRecord({ input: Buffer.concat(chunks), dataDir, command: positionals, warn });
+}
+
 const [first, ...rest] = process.argv.slice(2);
 
 if (first === undefined || first === "--help" || first === "-h") {
@@ -133,6 +168,8 @@ if (first === undefined || first === "--help" || first === "-h") {
   process.exitCode = await runCollect(rest);
 } else if (first === "serve") {
   process.exitCode = await runServe(rest);
+} else if (first === "statusline-record") {
+  process.exitCode = await runStatuslineRecord(rest);
 } else {
   process.stderr.write(`kanten: unknown argument: ${first}\n\n${USAGE}`);
   process.exitCode = 2;
