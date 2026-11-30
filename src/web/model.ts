@@ -1,12 +1,12 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { DAILY_SCHEMA_VERSION, type Daily, type Metrics } from "../aggregate/daily.ts";
-import type { Initiative } from "../config.ts";
+import { checkDate, type Initiative } from "../config.ts";
 import { addDays } from "../time.ts";
 
 /**
- * Outcomes as the optional collectors (#5) write them into the daily file. The screen only reads the fields
- * below and shows the outcome parts when at least one day in view has them. Nothing else of #5 is used.
+ * Outcomes as the optional collectors (GitHub, Orca) write them into the daily file. The screen only reads the
+ * fields below, and shows the outcome parts only when at least one day in view has them.
  */
 export interface DailyOutcomes {
   github?: { mergedPrs?: number; manualMerges?: number } | null;
@@ -38,6 +38,12 @@ export function loadDaily(dataDir: string, from: string | null): LoadResult {
   for (const name of names.sort()) {
     const date = DAILY_FILE.exec(name)?.[1];
     if (date === undefined || (from !== null && date < from)) continue;
+    try {
+      checkDate(date, name);
+    } catch {
+      problems.push(`${name}: not a real date`);
+      continue;
+    }
     try {
       const d = JSON.parse(readFileSync(join(dir, name), "utf8")) as DailyFile;
       if (d?.schemaVersion !== DAILY_SCHEMA_VERSION) {
@@ -135,6 +141,7 @@ export interface ProjectRow {
   away: number;
   tokens: number;
   costUsd: number;
+  unpricedResponses: number;
 }
 
 export interface WorkTypeRow {
@@ -271,6 +278,7 @@ export function buildModel(input: {
             away: 0,
             tokens: 0,
             costUsd: 0,
+            unpricedResponses: 0,
           },
           med: new Weighted(),
           p90: new Weighted(),
@@ -282,6 +290,7 @@ export function buildModel(input: {
       p.m.away += m.wait.away;
       p.m.tokens += m.tokens.total;
       p.m.costUsd += m.costUsd;
+      p.m.unpricedResponses += m.unpricedResponses ?? 0;
       p.med.add(m.wait.medianMs, m.wait.count);
       p.p90.add(m.wait.p90Ms, m.wait.count);
     }

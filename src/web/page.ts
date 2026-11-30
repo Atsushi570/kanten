@@ -291,7 +291,7 @@ function projects(model: Model, home: string | undefined): string {
   const body = shown
     .map(
       (p) =>
-        `<tr><th scope="row" class="path" title="${esc(p.project)}">${pathCell(shortPath(p.project, home))}</th><td class="n">${p.interventions}</td><td class="n">${p.waitMedianMs === null ? "—" : esc(fmtDuration(p.waitMedianMs))}</td><td class="n">${p.waitP90Ms === null ? "—" : esc(fmtDuration(p.waitP90Ms))}</td><td class="n">${p.away}</td><td class="n">${esc(fmtTokens(p.tokens))}</td><td class="n">${esc(fmtUsd(p.costUsd))}</td></tr>`,
+        `<tr><th scope="row" class="path" title="${esc(p.project)}">${pathCell(shortPath(p.project, home))}</th><td class="n">${p.interventions}</td><td class="n">${p.waitMedianMs === null ? "—" : esc(fmtDuration(p.waitMedianMs))}</td><td class="n">${p.waitP90Ms === null ? "—" : esc(fmtDuration(p.waitP90Ms))}</td><td class="n">${p.away}</td><td class="n">${esc(fmtTokens(p.tokens))}</td><td class="n"${p.unpricedResponses > 0 ? ` title="${esc(`価格表に無いモデルの応答 ${p.unpricedResponses} 件を含まない`)}"` : ""}>${esc(fmtUsd(p.costUsd))}${p.unpricedResponses > 0 ? " 以上" : ""}</td></tr>`,
     )
     .join("");
   return `<section class="card" aria-labelledby="h-proj">

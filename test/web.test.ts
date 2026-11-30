@@ -186,11 +186,13 @@ test("outcomes appear only when the daily data has them", () => {
 test("the cost says when some responses had no price", () => {
   const d = day("2026-11-30", 2, 2, 1000);
   d.totals.unpricedResponses = 3;
+  d.projects = { "/home/demo/work/alpha": { ...d.totals, unpricedResponses: 3 } };
   const model = buildModel({ load: loaded(d), today: "2026-11-30", range: 14, initiatives: [] });
   assert.equal(model.totals.unpricedResponses, 3);
   const html = renderPage(model);
   assert.match(html, /\$0\.02 以上/);
   assert.match(html, /価格表に無いモデルの応答が 3 件/);
+  assert.match(html, /価格表に無いモデルの応答 3 件を含まない">\$0\.02 以上/);
   assert.doesNotMatch(
     renderPage(
       buildModel({ load: loaded(day("2026-11-30", 2, 2, 1000)), today: "2026-11-30", range: 14, initiatives: [] }),
@@ -274,9 +276,11 @@ test("loadDaily reads daily files from a date on and reports broken ones", () =>
   badProject.projects["/x"] = { interventions: 1 } as Metrics;
   writeFileSync(join(dir, "daily", "2026-11-26.json"), JSON.stringify(badProject));
   writeFileSync(join(dir, "daily", "2026-11-25.json"), "null");
+  writeFileSync(join(dir, "daily", "2026-11-31.json"), JSON.stringify(day("2026-11-31", 1, 1, null)));
   const r = loadDaily(dir, "2026-11-10");
   assert.deepEqual([...r.days.keys()], ["2026-11-29"]);
-  assert.equal(r.problems.length, 5);
+  assert.equal(r.problems.length, 6);
+  assert.match(r.problems.join("\n"), /2026-11-31\.json: not a real date/);
   assert.match(r.problems.join("\n"), /2026-11-27\.json: missing or malformed totals/);
   assert.match(r.problems.join("\n"), /2026-11-26\.json: missing or malformed projects\["\/x"\]/);
   assert.match(r.problems.join("\n"), /2026-11-28\.json: unsupported schemaVersion 99/);
