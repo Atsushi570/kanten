@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
-import { appendFileSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { aggregateDay, type OutcomeSource } from "./aggregate/daily.ts";
+import { aggregateDay, type OutcomeSource, outcomeKey } from "./aggregate/daily.ts";
 import { type Classifier, unclassified } from "./classify/index.ts";
 import { type Config, DEFAULT_INJECTED_PROMPTS, excludeMatcher } from "./config.ts";
 import type { KantenEvent, OutcomeEvent } from "./events.ts";
@@ -184,7 +184,11 @@ export async function collect(config: Config, opts: CollectOptions = {}): Promis
   const newOutcomes = appendOutcomes(dataDir, outcomes);
 
   const days = [
-    ...new Set([...affectedDays(dataDir, logEvents, tz), ...newOutcomes.map((e) => localDateHour(e.ts, tz).date)]),
+    ...new Set([
+      ...affectedDays(dataDir, logEvents, tz),
+      // After a rebuild, days that have only outcomes have to be written again too.
+      ...(rebuilt ? allOutcomes(dataDir) : newOutcomes).map((e) => localDateHour(e.ts, tz).date),
+    ]),
   ]
     .sort()
     .filter((d) => since === null || d >= since);
@@ -293,8 +297,9 @@ function outcomesFile(dataDir: string, utcDate: string): string {
 }
 
 /**
- * Append the outcomes that are not already in their day's file, and return those. A merge read again
- * with the same content is not written twice; one whose content changed is, and the later line wins.
+ * Append the outcomes that differ from the last line for the same outcome in their day's file, and
+ * return those. A merge read again with the same content is not written twice; one whose content
+ * changed is, and the later line wins.
  */
 function appendOutcomes(dataDir: string, events: OutcomeEvent[]): OutcomeEvent[] {
   const added: OutcomeEvent[] = [];
@@ -305,14 +310,33 @@ function appendOutcomes(dataDir: string, events: OutcomeEvent[]): OutcomeEvent[]
   }
   for (const [day, list] of byDay) {
     const file = outcomesFile(dataDir, day);
-    const existing = new Set(readJsonl<OutcomeEvent>(file).map((e) => JSON.stringify(e)));
-    const lines = list.map((e) => JSON.stringify(e)).filter((l) => !existing.has(l));
+    const last = new Map(readJsonl<OutcomeEvent>(file).map((e) => [outcomeKey(e), JSON.stringify(e)]));
+    const lines: string[] = [];
+    for (const e of list) {
+      const line = JSON.stringify(e);
+      if (last.get(outcomeKey(e)) === line) continue;
+      last.set(outcomeKey(e), line);
+      lines.push(line);
+    }
     if (lines.length === 0) continue;
     mkdirSync(join(dataDir, "outcomes"), { recursive: true });
     appendFileSync(file, `${lines.join("\n")}\n`);
     for (const l of lines) added.push(JSON.parse(l) as OutcomeEvent);
   }
   return added;
+}
+
+function allOutcomes(dataDir: string): OutcomeEvent[] {
+  let files: string[];
+  try {
+    files = readdirSync(join(dataDir, "outcomes"));
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw err;
+  }
+  return files
+    .filter((f) => f.endsWith(".jsonl"))
+    .flatMap((f) => readJsonl<OutcomeEvent>(join(dataDir, "outcomes", f)));
 }
 
 function readJsonl<T>(file: string): T[] {

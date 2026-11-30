@@ -141,6 +141,7 @@ export class CodexParser {
       }
       case "token_count": {
         // Older files have only these running counts. Files with per-response records repeat them here.
+        // One that came before the first record is dropped when the day is counted; see dropRunningCounts.
         if (this.state.hasRecords) return null;
         const info = obj(p.info);
         const last = obj(info?.last_token_usage);
@@ -150,7 +151,7 @@ export class CodexParser {
           if (total === this.state.lastTotal) return null;
           this.state.lastTotal = total;
         }
-        return [this.#response(`codex:${base.sessionId}:tokens:${ts}`, null, last, ts)];
+        return [this.#response(`codex:${base.sessionId}:running:${ts}`, null, last, ts)];
       }
       default:
         return null;
@@ -162,7 +163,7 @@ export class CodexParser {
     const usage = obj(p.usage);
     if (!usage || this.#base(ts) === null) return null;
     const responseId = str(p.response_id);
-    const id = responseId === null ? `codex:${this.state.threadId}:tokens:${ts}` : `codex:response:${responseId}`;
+    const id = responseId === null ? `codex:${this.state.threadId}:record:${ts}` : `codex:response:${responseId}`;
     return [this.#response(id, responseId, usage, ts)];
   }
 

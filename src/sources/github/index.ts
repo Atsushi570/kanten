@@ -120,6 +120,21 @@ interface WorkflowRun {
   updated_at: string;
 }
 
+const PAGE_SIZE = 100;
+
+/** Every Actions run of the head commit, page by page. */
+async function workflowRuns(opts: GithubOptions, pr: PullRequest): Promise<WorkflowRun[]> {
+  const runs: WorkflowRun[] = [];
+  for (let page = 1; ; page++) {
+    const path = `repos/${pr.repo}/actions/runs?head_sha=${pr.headSha}&per_page=${PAGE_SIZE}&page=${page}`;
+    const res = JSON.parse(await opts.run(opts.command, ["api", path]));
+    const got = (res.workflow_runs ?? []) as WorkflowRun[];
+    runs.push(...got);
+    const total = typeof res.total_count === "number" ? res.total_count : Number.POSITIVE_INFINITY;
+    if (got.length < PAGE_SIZE || runs.length >= total) return runs;
+  }
+}
+
 const PASSING = new Set(["success", "skipped", "neutral"]);
 
 /**
@@ -129,12 +144,9 @@ const PASSING = new Set(["success", "skipped", "neutral"]);
  */
 async function checksPassedAt(opts: GithubOptions, pr: PullRequest): Promise<string | null> {
   if (pr.headSha === "") return null;
-  const res = JSON.parse(
-    await opts.run(opts.command, ["api", `repos/${pr.repo}/actions/runs?head_sha=${pr.headSha}&per_page=100`]),
-  );
   const mergedAt = Date.parse(pr.mergedAt);
   const latest = new Map<string, WorkflowRun>();
-  for (const run of (res.workflow_runs ?? []) as WorkflowRun[]) {
+  for (const run of await workflowRuns(opts, pr)) {
     if (run.status !== "completed" || Date.parse(run.updated_at) > mergedAt) continue;
     const key = `${run.workflow_id}:${run.event}`;
     const kept = latest.get(key);

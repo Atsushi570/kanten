@@ -97,7 +97,7 @@ export function aggregateDay(
   opts: AggregateOptions,
   outcomeEvents: OutcomeEvent[] = [],
 ): Daily {
-  const ofDay = dedupe(events).filter(
+  const ofDay = dropRunningCounts(dedupe(events)).filter(
     (e) => !opts.isExcluded(e.project) && localDateHour(e.ts, opts.timezone).date === date,
   );
   const awayMs = opts.awayThresholdMinutes * 60_000;
@@ -175,11 +175,15 @@ export function aggregateDay(
   return daily;
 }
 
-/** A later line for the same id replaces an earlier one: an automation run's status, or a merge read again. */
+/** Lines with the same key are one outcome; the later line wins. An automation run is keyed by the run. */
+export function outcomeKey(e: OutcomeEvent): string {
+  return e.type === "automation-run" ? `run:${e.runId}` : e.id;
+}
+
 function latestById(events: OutcomeEvent[]): OutcomeEvent[] {
-  const byId = new Map<string, OutcomeEvent>();
-  for (const e of events) byId.set(e.type === "automation-run" ? `run:${e.runId}` : e.id, e);
-  return [...byId.values()];
+  const byKey = new Map<string, OutcomeEvent>();
+  for (const e of events) byKey.set(outcomeKey(e), e);
+  return [...byKey.values()];
 }
 
 function aggregateOutcomes(events: OutcomeEvent[], enabled: OutcomeSource[]): Outcomes {
@@ -228,6 +232,18 @@ export function dedupe(events: KantenEvent[]): KantenEvent[] {
   const mainMessages = new Set<string>();
   for (const e of byId.values()) if (e.type === "response" && !e.sidechain) mainMessages.add(e.messageId);
   return [...byId.values()].filter((e) => !(e.type === "response" && e.sidechain && mainMessages.has(e.messageId)));
+}
+
+/**
+ * Codex's running token counts stand in for per-response records only in files that have none.
+ * When a session has records, a running count written before the first of them would count the
+ * same response twice, so the running counts of that session are dropped.
+ */
+function dropRunningCounts(events: KantenEvent[]): KantenEvent[] {
+  const isRunning = (e: KantenEvent) => e.source === "codex" && e.type === "response" && e.id.includes(":running:");
+  const recorded = new Set<string>();
+  for (const e of events) if (e.source === "codex" && e.type === "response" && !isRunning(e)) recorded.add(e.sessionId);
+  return events.filter((e) => !(isRunning(e) && recorded.has(e.sessionId)));
 }
 
 function isSidechainResponse(e: KantenEvent): boolean {

@@ -123,7 +123,9 @@ Codex のログも同じ出来事に直して同じファイルに追記する�
 | `injected` | `turn_trigger` が `exec` などのもの。人のターンでも、続く `UserMessage` の本文が差し込まれた指示のルールに当たったもの | 同上 |
 | `interrupt` | `turn_aborted` で `reason` が `interrupted` のもの | `codex:<スレッド ID>:abort:<ターン ID>` |
 | `turn` | `task_complete` の `duration_ms` | `codex:<スレッド ID>:done:<ターン ID>` |
-| `response` | `token_usage_record`。これが無い古いファイルでは `token_count` の `last_token_usage`（累計が前の行と同じものは捨てる） | `codex:response:<response_id>`、`token_count` からは `codex:<スレッド ID>:tokens:<時刻>` |
+| `response` | `token_usage_record`。これが無い古いファイルでは `token_count` の `last_token_usage`（累計が前の行と同じものは捨てる） | `codex:response:<response_id>`（`response_id` が無ければ `codex:<スレッド ID>:record:<時刻>`）、`token_count` からは `codex:<スレッド ID>:running:<時刻>` |
+
+`token_count` から作った応答は、同じスレッドに `token_usage_record` から作った応答が 1 件でもあれば、集計のときに捨てる。`token_usage_record` より前に `token_count` が書かれたファイルで、同じ応答を 2 度数えないためである。
 
 待ち時間は、同じスレッドの前のターンの `task_complete` から、人が始めた次のターンの `task_started` までである。レビューなどのサブエージェントのスレッド（`session_meta` の `source` が `subagent` を持つ）のターンは、介入にも差し込まれた指示にも数えず、トークンだけを数える。
 
@@ -138,7 +140,7 @@ GitHub と Orca の成果は `outcomes/` に別に置く。型は `src/events.ts
 | `item-completed` | ワークスペースが完了の状態になった | `orca:item-completed:<ワークスペース ID>:<時刻>` |
 | `automation-run` | 自動実行。`runId`・`status` | `orca:run:<実行 ID>:<状態>` |
 
-内容がまったく同じ行は 2 度書かない。同じ `id` で内容の違う行（読み直した PR のチェックの結果が変わったなど）は足し、後の行を使う。
+同じ成果（自動実行は同じ実行、ほかは同じ `id`）の最後の行と内容がまったく同じ行は書かない。内容の違う行（読み直した PR のチェックの結果が変わった、自動実行の状態が変わったなど）は足し、後の行を使う。
 
 ## 分類器の口（#4 が実装する）
 
@@ -189,7 +191,7 @@ JSON で書き、`--config` で場所を渡す。渡さなければ `$XDG_CONFIG
 | `orca.command` | `"orca"` | 実行する `orca` のパス |
 | `orca.completedStatuses` | `["completed"]` | 完了とみなすワークスペースの状態 |
 
-ログの読み方や数え方に関わる項目（`pricing`・`dataDir`・`github`・`orca` 以外のすべて）を変えると、次の実行で全部のログを読み直す。そのとき警告を 1 行出す。読み直しでは `events/` と `daily/` を作り直すが、`outcomes/` は消さない。Orca の過去の状態は後から読めないからである。GitHub の設定を変えても、すでに書いた成果は残る。消したいときは `outcomes/` を消す。
+ログの読み方や数え方に関わる項目（`pricing`・`dataDir`・`github`・`orca` 以外のすべて）を変えると、次の実行で全部のログを読み直す。そのとき警告を 1 行出す。読み直しでは `events/` と `daily/` を作り直すが、`outcomes/` は消さず、成果だけがある日の日ごとのデータも作り直す。Orca の過去の状態は後から読めないからである。GitHub の設定を変えても、すでに書いた成果は残る。消したいときは `outcomes/` を消す。
 
 ## 終了コード
 

@@ -221,3 +221,23 @@ test("cached input is part of Codex's input tokens, so it is taken out of the in
     cacheRead: 800,
   });
 });
+
+test("a running count written before the first per-response record is not counted twice", async () => {
+  const { config } = setup();
+  const sessions = config.codex.sessionsDirs[0] as string;
+  write(join(sessions, "2026/11/13/rollout-2026-11-13T20-00-00-thread-r.jsonl"), [
+    meta(at("20:00:00"), "thread-r", "/work/gamma"),
+    context(at("20:00:00"), "gpt-made-up", "/work/gamma"),
+    started(at("20:00:01"), "r1", "user"),
+    userMessage(at("20:00:01"), "r1", "Go"),
+    tokenCount(at("20:00:05"), usage(100, 0, 10), usage(100, 0, 10)),
+    record(at("20:00:05"), "r1", "resp_r1", usage(100, 0, 10)),
+    record(at("20:00:08"), "r1", "resp_r2", usage(50, 0, 5)),
+    tokenCount(at("20:00:08"), usage(50, 0, 5), usage(150, 0, 15)),
+    complete(at("20:00:09"), "r1", 8_000),
+  ]);
+  await collect(config);
+  const gamma = daily(config, "2026-11-13").projects["/work/gamma"];
+  assert.equal(gamma?.apiResponses, 2);
+  assert.equal(gamma?.tokens.total, 165);
+});

@@ -273,7 +273,7 @@ test("the optional sources run only when enabled", async () => {
   assert.deepEqual(calls, []);
 });
 
-test("outcomes survive a rebuild of the logs", async () => {
+test("outcomes survive a rebuild of the logs, and days with only outcomes are written again", async () => {
   const config = setup({ orca: { enabled: true } });
   const { run } = fakeRun([
     [
@@ -283,9 +283,45 @@ test("outcomes survive a rebuild of the logs", async () => {
     ["automations runs", () => ({ ok: true, result: { runs: [] } })],
   ]);
   await collect(config, { runCommand: run, now: () => new Date("2026-11-20T09:00:00Z") });
-  const result = await collect(config, { rebuild: true, runCommand: run, now: () => new Date("2026-11-20T10:00:00Z") });
+  const before = daily(config, "2026-11-20");
+  const result = await collect(config, { rebuild: true, runCommand: run, now: () => new Date("2026-11-22T10:00:00Z") });
   assert.equal(result.rebuilt, true);
-  const orca = daily(config, "2026-11-20").outcomes?.orca;
-  assert.equal(orca?.itemsCompleted, 1);
-  assert.equal(orca?.items?.total, 1);
+  assert.deepEqual(result.days, ["2026-11-20", "2026-11-22"]);
+  assert.deepEqual(daily(config, "2026-11-20"), before);
+  assert.equal(before.outcomes?.orca?.itemsCompleted, 1);
+  assert.equal(before.outcomes?.orca?.items?.total, 1);
+});
+
+test("Orca: a run whose status goes back to an earlier one ends with that status", async () => {
+  const config = setup({ orca: { enabled: true } });
+  let status = "running";
+  const { run } = fakeRun([
+    ["worktree list", () => ({ ok: true, result: { worktrees: [] } })],
+    ["automations runs", () => ({ ok: true, result: { runs: [automationRun("r1", status, "2026-11-20T04:00:00Z")] } })],
+  ]);
+  for (const s of ["running", "dispatch_failed", "running"]) {
+    status = s;
+    await collect(config, { runCommand: run, now: () => new Date("2026-11-20T09:00:00Z") });
+  }
+  assert.deepEqual(daily(config, "2026-11-20").outcomes?.orca?.automationRuns.byStatus, { running: 1 });
+});
+
+test("GitHub: Actions runs are read page by page", async () => {
+  const afterMerge = Array.from({ length: 100 }, () => workflowRun(1, "success", "2026-11-20T11:00:00Z", "push"));
+  const { run, calls } = fakeRun([
+    ["graphql", () => search([pr("PR_9", "made-up/app", "2026-11-20T10:00:00Z", "User")])],
+    ["&page=1", () => ({ total_count: 101, workflow_runs: afterMerge })],
+    ["&page=2", () => ({ total_count: 101, workflow_runs: [workflowRun(2, "success", "2026-11-20T09:00:00Z")] })],
+  ]);
+  const { events, errors } = await collectGithub({
+    run,
+    command: "gh",
+    repos: [],
+    excludeRepos: [],
+    from: "2026-11-19",
+  });
+  assert.deepEqual(errors, []);
+  assert.equal(events.length, 1); // found by both searches, kept once
+  assert.equal(events[0]?.checkToMergeMs, 3_600_000);
+  assert.equal(calls.filter((a) => a[1]?.includes("actions/runs")).length, 2);
 });
