@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
-import type { AddressInfo } from "node:net";
+import { type AddressInfo, connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -183,6 +183,23 @@ test("outcomes appear only when the daily data has them", () => {
   assert.doesNotMatch(none, /マージされた PR/);
 });
 
+test("days after today are ignored, also when deciding what an outcome is", () => {
+  const model = buildModel({
+    load: loaded(
+      day("2026-11-30", 4, 4, 1000, { outcomes: { orca: { itemsCompleted: 2 } } }),
+      day("2026-12-05", 9, 9, 1000, { outcomes: { github: { mergedPrs: 5 } } }),
+    ),
+    today: "2026-11-30",
+    range: "all",
+    initiatives: [],
+  });
+  assert.equal(model.lastDataDate, "2026-11-30");
+  assert.equal(model.range.to, "2026-11-30");
+  assert.equal(model.outcomes?.unit, "itemsCompleted");
+  assert.equal(model.totals.outcomes, 2);
+  assert.equal(model.totals.interventions, 4);
+});
+
 test("the page shows every chart and table, escapes names and loads nothing from elsewhere", () => {
   const evil = "/home/demo/<script>alert(1)</script>";
   const d = day("2026-11-30", 5, 2, 120_000);
@@ -281,6 +298,20 @@ test("the server answers the page, a health check, and nothing else", async () =
     assert.equal((await fetch(`${base}/healthz`)).status, 200);
     assert.equal((await fetch(`${base}/daily/2026-11-30.json`)).status, 404);
     assert.equal((await fetch(`${base}/`, { method: "POST" })).status, 405);
+    // A request target that is not a valid URL gets a 400 and the server keeps running.
+    const raw = await new Promise<string>((resolve, reject) => {
+      const socket = connect((server.address() as AddressInfo).port, "127.0.0.1", () => {
+        socket.end("GET http://[ HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+      });
+      let out = "";
+      socket.on("data", (b) => {
+        out += b;
+      });
+      socket.on("end", () => resolve(out));
+      socket.on("error", reject);
+    });
+    assert.match(raw, /^HTTP\/1\.1 400/);
+    assert.equal((await fetch(`${base}/healthz`)).status, 200);
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }

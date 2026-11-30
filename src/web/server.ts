@@ -31,7 +31,15 @@ export function createWebServer(opts: ServeOptions): Server {
   const now = opts.now ?? Date.now;
   const home = opts.home ?? homedir();
   return createServer((req, res) => {
-    const url = new URL(req.url ?? "/", "http://localhost");
+    let url: URL;
+    try {
+      url = new URL(req.url ?? "/", "http://localhost");
+    } catch {
+      // A request line such as `GET http://[ HTTP/1.1` must not take the whole server down.
+      res.writeHead(400, { ...SECURITY_HEADERS, "content-type": "text/plain; charset=utf-8" });
+      res.end("bad request\n");
+      return;
+    }
     if (req.method !== "GET" && req.method !== "HEAD") {
       res.writeHead(405, { ...SECURITY_HEADERS, allow: "GET, HEAD", "content-type": "text/plain; charset=utf-8" });
       res.end("method not allowed\n");

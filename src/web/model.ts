@@ -149,14 +149,17 @@ export function buildModel(input: {
   initiatives: Initiative[];
 }): Model {
   const { load, today, range } = input;
-  const days = load.days;
+  // Files dated after today (a clock set back, a copied data directory) are not shown and must not decide anything.
+  const days = new Map([...load.days].filter(([date]) => date <= today));
   const known = [...days.keys()].sort();
   const lastDataDate = known.at(-1) ?? null;
   const from =
     range === "all" ? (known[0] !== undefined && known[0] < today ? known[0] : today) : addDays(today, -range + 1);
   const dates = datesBetween(from, today);
-  const hasOutcomes = [...days.values()].some((d) => d.outcomes != null);
-  const unit = outcomeUnit(days);
+  // Whether outcomes are shown and what counts as one are decided by the days in view only.
+  const inView = dates.flatMap((date) => days.get(date) ?? []);
+  const hasOutcomes = inView.some((d) => d.outcomes != null);
+  const unit = outcomeUnit(inView);
 
   const outcomeOf = (d: DailyFile | undefined): number => {
     if (!d?.outcomes) return 0;
@@ -353,8 +356,8 @@ export class Weighted {
   }
 }
 
-function outcomeUnit(days: Map<string, DailyFile>): OutcomeTotals["unit"] {
-  for (const d of days.values()) if (d.outcomes?.github) return "mergedPrs";
+function outcomeUnit(days: DailyFile[]): OutcomeTotals["unit"] {
+  for (const d of days) if (d.outcomes?.github) return "mergedPrs";
   return "itemsCompleted";
 }
 
