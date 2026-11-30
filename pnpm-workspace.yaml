@@ -1,0 +1,4 @@
+# Only settings for now; add `packages:` when the web UI (#6) becomes its own package.
+
+# Do not install a version that was published less than a week ago (minutes).
+minimumReleaseAge: 10080

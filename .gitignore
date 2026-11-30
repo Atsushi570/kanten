@@ -1,0 +1,6 @@
+node_modules/
+coverage/
+
+# Local configuration and generated data never belong in the repository.
+kanten.config.json
+data/
