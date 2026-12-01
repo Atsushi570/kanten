@@ -662,7 +662,7 @@ function limitTiles(model: Model): string {
   );
   const several = sources.some((s) => s.sevenDay.length > 1 || s.fiveHour.length > 1);
   return `<div><h3 class="flush">利用上限の使用率</h3><div class="tiles">${tiles.join("")}</div>
-<p class="note">使用率は、プランの利用上限に対する割合である。上限はトークン数では公開されていない。${several ? "リセットの時刻が違う枠が同時にあるのは、別のアカウントでも使っているためである。リセットの早い枠から番号を付けた。" : ""}Codex の値は <code>kanten collect</code> を実行したときに取り込む。</p></div>`;
+<p class="note">使用率は、プランの利用上限に対する割合である。上限はトークン数では公開されていない。${several ? "リセットの時刻が違う枠が同時にあるときは、リセットの早い枠から番号を付けた。2 つのアカウントで使っていると、こうなる。" : ""}Codex の値は <code>kanten collect</code> を実行したときに取り込む。</p></div>`;
 }
 
 function limitTile(label: string, w: CurrentLimit | null, color: string, tz: string): string {

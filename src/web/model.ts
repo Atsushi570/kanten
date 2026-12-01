@@ -736,7 +736,25 @@ function currentFiveHour(own: LimitSample[], weeklyRuns: WindowRun[], nowMs: num
     const at = Date.parse(last.resetsAt);
     return windowRuns(list, "fiveHour").filter((r) => Math.abs(at - Date.parse(r.resetsAt)) <= SAME_WINDOW_MS);
   });
-  return currentLimits(runs, nowMs);
+  // An account's weekly window can reset in the middle of a five-hour window: its readings before and after
+  // the weekly reset then name the same five-hour window, and count as one.
+  const merged: WindowRun[] = [];
+  for (const r of runs) {
+    const at = Date.parse(r.resetsAt);
+    const same = merged.find((m) => Math.abs(at - Date.parse(m.resetsAt)) <= SAME_WINDOW_MS);
+    if (!same) {
+      merged.push({ ...r, readings: [...r.readings] });
+      continue;
+    }
+    const readings = [...same.readings, ...r.readings].sort((a, b) => a.ts.localeCompare(b.ts));
+    let high = 0;
+    same.readings = readings.map((x) => {
+      high = Math.max(high, x.usedPercent);
+      return { ...x, usedPercent: high };
+    });
+    same.resetsAt = (same.readings.at(-1) as WindowReading).resetsAt;
+  }
+  return currentLimits(merged, nowMs);
 }
 
 /**

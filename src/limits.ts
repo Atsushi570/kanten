@@ -110,23 +110,20 @@ export function appendCodexLimitSamples(dataDir: string, samples: LimitSample[])
 }
 
 /**
- * Append a Claude Code reading, unless it says the same as a reading already in the last Claude Code file,
- * on whatever day that was. The status line is redrawn many times a minute, and the limits change far less
- * often. Not only the last reading is compared: with two accounts, or sessions that still hold an older
- * value, the readings come in turn, as 90, 3, 90, 3. Use within a window only grows, so a reading equal to
- * an earlier one, reset times included, tells nothing new.
+ * Append a Claude Code reading, unless it says the same as a reading already in today's UTC file. The
+ * status line is redrawn many times a minute, and the limits change far less often. Not only the last
+ * reading is compared: with two accounts, or sessions that still hold an older value, the readings come in
+ * turn, as 90, 3, 90, 3. Use within a window only grows, so a reading equal to an earlier one of the same
+ * day, reset times included, tells nothing new. Each day still gets its own first reading of each value, so
+ * that the day has values of its own.
  */
 export function recordClaudeCodeLimits(dataDir: string, windows: LimitWindows, now: Date): boolean {
   const ts = now.toISOString();
-  const today = ts.slice(0, 10);
-  const lastFile = limitFileNames(dataDir, "claude-code")
-    .filter((name) => name.slice(0, 10) <= today)
-    .at(-1);
-  const earlier = lastFile === undefined ? [] : readSamples(join(limitsDir(dataDir, "claude-code"), lastFile));
-  if (earlier.some((s) => sameWindows(s, windows))) return false;
+  const file = limitsFile(dataDir, "claude-code", ts.slice(0, 10));
+  if (readSamples(file).some((s) => sameWindows(s, windows))) return false;
   const sample: LimitSample = { id: `claude-code:limits:${ts}`, ts, source: "claude-code", ...windows };
   mkdirSync(limitsDir(dataDir, "claude-code"), { recursive: true });
-  appendFileSync(limitsFile(dataDir, "claude-code", today), `${JSON.stringify(sample)}\n`);
+  appendFileSync(file, `${JSON.stringify(sample)}\n`);
   return true;
 }
 
