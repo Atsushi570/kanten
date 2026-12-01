@@ -109,21 +109,34 @@ export function appendCodexLimitSamples(dataDir: string, samples: LimitSample[])
   }
 }
 
+/** How often a reading that says nothing new is still written, so that the time a window was last read stays known. */
+export const REPEAT_MS = 10 * 60_000;
+
 /**
- * Append a Claude Code reading, unless it says the same as a reading already in today's UTC file. The
- * status line is redrawn many times a minute, and the limits change far less often. Not only the last
- * reading is compared: with two accounts, or sessions that still hold an older value, the readings come in
- * turn, as 90, 3, 90, 3. Use within a window only grows, so a reading equal to an earlier one of the same
- * day, reset times included, tells nothing new. Each day still gets its own first reading of each value, so
- * that the day has values of its own.
+ * Append a Claude Code reading, unless the last reading of the same weekly window, in the last Claude
+ * Code file, says the same and was taken less than `REPEAT_MS` ago. The status line is redrawn many times
+ * a minute, and the limits change far less often. Not only the last reading is compared: with two
+ * accounts, or sessions that still hold an older value, the readings of two windows come in turn, as 90,
+ * 3, 90, 3. A repeat is still written now and then, so that the page knows when each window was last read
+ * and each day, in any time zone, has readings of its own.
  */
 export function recordClaudeCodeLimits(dataDir: string, windows: LimitWindows, now: Date): boolean {
   const ts = now.toISOString();
-  const file = limitsFile(dataDir, "claude-code", ts.slice(0, 10));
-  if (readSamples(file).some((s) => sameWindows(s, windows))) return false;
+  const today = ts.slice(0, 10);
+  const lastFile = limitFileNames(dataDir, "claude-code")
+    .filter((name) => name.slice(0, 10) <= today)
+    .at(-1);
+  const earlier = lastFile === undefined ? [] : readSamples(join(limitsDir(dataDir, "claude-code"), lastFile));
+  const week = (w: LimitWindows) => (w.sevenDay === null ? null : Date.parse(w.sevenDay.resetsAt));
+  const at = week(windows);
+  const last = earlier.findLast((s) => {
+    const other = week(s);
+    return at === null || other === null ? at === other : Math.abs(at - other) <= REPEAT_MS;
+  });
+  if (last && sameWindows(last, windows) && now.getTime() - Date.parse(last.ts) < REPEAT_MS) return false;
   const sample: LimitSample = { id: `claude-code:limits:${ts}`, ts, source: "claude-code", ...windows };
   mkdirSync(limitsDir(dataDir, "claude-code"), { recursive: true });
-  appendFileSync(file, `${JSON.stringify(sample)}\n`);
+  appendFileSync(limitsFile(dataDir, "claude-code", today), `${JSON.stringify(sample)}\n`);
   return true;
 }
 

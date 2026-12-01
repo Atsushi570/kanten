@@ -312,37 +312,50 @@ test("statusline-record keeps only the usage limits and returns what the earlier
   assert.equal(readLimitSamples(dataDir, null).length, 2);
 });
 
-test("on a new UTC day, the same Claude Code limits are written once more, so the day has its own values", () => {
-  const dataDir = join(mkdtempSync(join(tmpdir(), "kanten-limits-")), "data");
-  const a = {
-    fiveHour: { usedPercent: 20, resetsAt: "2026-12-02T02:00:00.000Z" },
-    sevenDay: { usedPercent: 90, resetsAt: "2026-12-03T09:00:00.000Z" },
-  };
-  const b = {
-    fiveHour: { usedPercent: 5, resetsAt: "2026-12-02T03:00:00.000Z" },
-    sevenDay: { usedPercent: 3, resetsAt: "2026-12-05T21:00:00.000Z" },
-  };
-  assert.equal(recordClaudeCodeLimits(dataDir, a, new Date("2026-12-01T23:00:00Z")), true);
-  assert.equal(recordClaudeCodeLimits(dataDir, b, new Date("2026-12-01T23:01:00Z")), true);
-  assert.equal(recordClaudeCodeLimits(dataDir, a, new Date("2026-12-02T01:00:00Z")), true);
-  assert.equal(recordClaudeCodeLimits(dataDir, b, new Date("2026-12-02T01:01:00Z")), true);
-  assert.equal(recordClaudeCodeLimits(dataDir, a, new Date("2026-12-02T01:02:00Z")), false);
-  const samples = readLimitSamples(dataDir, null);
-  assert.deepEqual(
-    samples.map((s) => s.ts),
-    ["2026-12-01T23:00:00.000Z", "2026-12-01T23:01:00.000Z", "2026-12-02T01:00:00.000Z", "2026-12-02T01:01:00.000Z"],
-  );
-  const model = buildModel({
+const limitsModel = (limits: LimitSample[], today: string, now: string, timezone: string) =>
+  buildModel({
     load: { days: new Map(), problems: [] },
-    today: "2026-12-02",
+    today,
     range: 14,
     initiatives: [],
     kpi: KPI,
-    limits: samples,
-    timezone: "UTC",
-    now: "2026-12-02T02:00:00.000Z",
+    limits,
+    timezone,
+    now,
   });
-  assert.deepEqual(model.plan.weeklyByDay.at(-1)?.bySource, { "claude-code": [90, 3] });
+
+test("a repeated Claude Code reading is written again after 10 minutes, so each day in the page's time zone has values", () => {
+  const dataDir = join(mkdtempSync(join(tmpdir(), "kanten-limits-")), "data");
+  const windows = {
+    fiveHour: { usedPercent: 20, resetsAt: "2026-12-01T18:00:00.000Z" },
+    sevenDay: { usedPercent: 40, resetsAt: "2026-12-05T21:00:00.000Z" },
+  };
+  // 23:00 and 01:00 in Tokyo: the same UTC day, two days on the page.
+  assert.equal(recordClaudeCodeLimits(dataDir, windows, new Date("2026-12-01T14:00:00Z")), true);
+  assert.equal(recordClaudeCodeLimits(dataDir, windows, new Date("2026-12-01T14:05:00Z")), false);
+  assert.equal(recordClaudeCodeLimits(dataDir, windows, new Date("2026-12-01T16:00:00Z")), true);
+  const model = limitsModel(readLimitSamples(dataDir, null), "2026-12-02", "2026-12-01T17:00:00.000Z", "Asia/Tokyo");
+  assert.deepEqual(
+    model.plan.weeklyByDay.slice(-2).map((d) => d.bySource),
+    [{ "claude-code": [40] }, { "claude-code": [40] }],
+  );
+});
+
+test("a window read again after another window reset keeps its last reading time, so the reset window leaves the day", () => {
+  const dataDir = join(mkdtempSync(join(tmpdir(), "kanten-limits-")), "data");
+  const a = {
+    fiveHour: { usedPercent: 20, resetsAt: "2026-12-01T05:00:00.000Z" },
+    sevenDay: { usedPercent: 40, resetsAt: "2026-12-05T21:00:00.000Z" },
+  };
+  const b = {
+    fiveHour: { usedPercent: 5, resetsAt: "2026-12-01T06:00:00.000Z" },
+    sevenDay: { usedPercent: 90, resetsAt: "2026-12-01T02:30:00.000Z" },
+  };
+  assert.equal(recordClaudeCodeLimits(dataDir, a, new Date("2026-12-01T01:00:00Z")), true);
+  assert.equal(recordClaudeCodeLimits(dataDir, b, new Date("2026-12-01T02:00:00Z")), true);
+  assert.equal(recordClaudeCodeLimits(dataDir, a, new Date("2026-12-01T03:00:00Z")), true);
+  const model = limitsModel(readLimitSamples(dataDir, null), "2026-12-01", "2026-12-01T04:00:00.000Z", "UTC");
+  assert.deepEqual(model.plan.weeklyByDay.at(-1)?.bySource, { "claude-code": [40] });
 });
 
 test("the same Claude Code limits are not written again when two accounts' readings come in turn", () => {
