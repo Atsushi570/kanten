@@ -277,21 +277,21 @@ export function autonomyAnswer(model: Model): { main: string; sub: string } {
   const compared = effects.filter((e) => e.before !== null && e.after !== null);
   const latest = compared.at(-1);
   /** Why an initiative was not compared, as the end of a sentence. */
-  const why = (e: AutonomyEffect) =>
-    e.after === null && e.afterPending
-      ? "あとの週がまだ終わっていないので"
-      : e.before === null && e.after === null
-        ? "前にもあとにも介入のある終わった週が無いので"
-        : e.before === null
-          ? "前に介入のある終わった週が無いので"
-          : "次の施策までに、介入のある終わった週が無いので";
+  const why = (e: AutonomyEffect) => {
+    if (e.after === null && e.afterPending) return "あとの週がまだ終わっていないので";
+    if (e.before === null && e.after === null) return "前にもあとにも介入のある終わった週が無いので";
+    if (e.before === null) return "前に介入のある終わった週が無いので";
+    const hasNext = effects.some((x) => x.initiative.n > e.initiative.n);
+    return hasNext ? "次の施策までに、介入のある終わった週が無いので" : "あとに介入のある終わった週が無いので";
+  };
   const pending = effects
     .filter((e) => e.initiative.n > (latest?.initiative.n ?? 0))
     .map((e) => `施策 ${e.initiative.n}（${shortDate(e.initiative.date)}）は、${why(e)}比べていない。`);
   if (latest?.before && latest.after) {
     const { initiative: ini, before, after } = latest;
-    // One decimal, or two when one would show the same value on both sides.
-    const digits = fmtNum(before.autonomy, 1) === fmtNum(after.autonomy, 1) ? 2 : 1;
+    // One decimal, or more when fewer would show the same value on both sides of a clear change.
+    let digits = 1;
+    while (digits < 4 && fmtNum(before.autonomy, digits) === fmtNum(after.autonomy, digits)) digits++;
     const b = fmtNum(before.autonomy, digits);
     const a = fmtNum(after.autonomy, digits);
     const moved = !isClearChange(before.autonomy, after.autonomy)
@@ -319,7 +319,7 @@ export function autonomyAnswer(model: Model): { main: string; sub: string } {
   const lastWeek = model.weeks.filter((w) => !w.partial && w.autonomy !== null).at(-1);
   const hint =
     model.initiativeCount > 0
-      ? "期間を長くすると、前の施策の前後を比べる。"
+      ? "設定にある施策は、表示している週より前か、今日より後の日付である。期間を長くすると、前の施策の前後を比べる。"
       : "設定の <code>initiatives</code> に施策の日付と名前を書くと、その前後の週の自走度を比べてここに書く。";
   const head = model.initiativeCount > 0 ? "表示している週には施策が無い。" : "施策が登録されていない。";
   if (!lastWeek || lastWeek.autonomy === null) {

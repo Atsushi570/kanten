@@ -315,7 +315,7 @@ export interface Model {
   weekInitiatives: NumberedInitiative[];
   /** Autonomy before and after each of `weekInitiatives`, in the same order. */
   effects: AutonomyEffect[];
-  /** Initiatives in the settings up to today, shown or not. */
+  /** Initiatives in the settings, shown or not. */
   initiativeCount: number;
   /** Interventions by weekday (0 = Monday) and local hour. */
   heatmap: number[][];
@@ -677,7 +677,7 @@ export function buildModel(input: {
     weeks,
     weekInitiatives,
     effects: autonomyEffects(weeks, weekInitiatives),
-    initiativeCount: input.initiatives.filter((i) => i.date <= today).length,
+    initiativeCount: input.initiatives.length,
     heatmap,
     projects: projectRows,
     workTypes: workTypeRows,
