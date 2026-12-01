@@ -896,6 +896,14 @@ test("the lead sentence answers whether autonomy went up after the last initiati
     "施策 1（11/16）は、あとに介入のある終わった週が無いので自走度の前後を比べられない。",
   );
   assert.equal(
+    answer([effect(1, "2026-11-16", 0, 0.00001)]).main,
+    "施策 1 のあと、自走度は 0 から 0.00001 に上がった。",
+  );
+  assert.equal(
+    answer([effect(1, "2026-12-01", null, null, true)]).main,
+    "施策 1（12/1）は、前に介入のある終わった週が無いので自走度の前後を比べられない。",
+  );
+  assert.equal(
     answer([effect(1, "2026-11-16", 0.011, 0.014)]).main,
     "施策 1 のあと、自走度は 0.011 から 0.014 に上がった。",
   );

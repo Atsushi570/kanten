@@ -278,9 +278,10 @@ export function autonomyAnswer(model: Model): { main: string; sub: string } {
   const latest = compared.at(-1);
   /** Why an initiative was not compared, as the end of a sentence. */
   const why = (e: AutonomyEffect) => {
-    if (e.after === null && e.afterPending) return "あとの週がまだ終わっていないので";
-    if (e.before === null && e.after === null) return "前にもあとにも介入のある終わった週が無いので";
+    // Without a week before, waiting for the weeks after does not help, so that reason comes first.
+    if (e.before === null && e.after === null && !e.afterPending) return "前にもあとにも介入のある終わった週が無いので";
     if (e.before === null) return "前に介入のある終わった週が無いので";
+    if (e.afterPending) return "あとの週がまだ終わっていないので";
     const hasNext = effects.some((x) => x.initiative.n > e.initiative.n);
     return hasNext ? "次の施策までに、介入のある終わった週が無いので" : "あとに介入のある終わった週が無いので";
   };
@@ -292,8 +293,11 @@ export function autonomyAnswer(model: Model): { main: string; sub: string } {
     // One decimal, or more when fewer would show the same value on both sides of a clear change.
     let digits = 1;
     while (digits < 4 && fmtNum(before.autonomy, digits) === fmtNum(after.autonomy, digits)) digits++;
-    const b = fmtNum(before.autonomy, digits);
-    const a = fmtNum(after.autonomy, digits);
+    // Past four decimals, two significant digits.
+    const same = fmtNum(before.autonomy, digits) === fmtNum(after.autonomy, digits);
+    const show = (v: number) => (same ? String(Number(v.toPrecision(2))) : fmtNum(v, digits));
+    const b = show(before.autonomy);
+    const a = show(after.autonomy);
     const moved = !isClearChange(before.autonomy, after.autonomy)
       ? `ほぼ変わらない（${b} から ${a}）`
       : ` ${b} から ${a} に${after.autonomy > before.autonomy ? "上がった" : "下がった"}`;
@@ -311,7 +315,7 @@ export function autonomyAnswer(model: Model): { main: string; sub: string } {
     const e = effects.at(-1) as AutonomyEffect;
     return {
       main: esc(
-        `施策 ${e.initiative.n}（${shortDate(e.initiative.date)}）は、${why(e)}自走度の前後を${e.afterPending && e.after === null ? "まだ" : ""}比べられない。`,
+        `施策 ${e.initiative.n}（${shortDate(e.initiative.date)}）は、${why(e)}自走度の前後を${e.before !== null && e.afterPending ? "まだ" : ""}比べられない。`,
       ),
       sub: esc(pending.slice(0, -1).join("")),
     };
