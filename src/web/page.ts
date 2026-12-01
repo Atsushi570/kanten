@@ -1,8 +1,12 @@
 import type { SessionSource } from "../events.ts";
 import { localDateHour } from "../time.ts";
 import {
+  type AutonomyEffect,
+  CLEAR_CHANGE,
   type CurrentLimit,
-  type Delta,
+  EFFECT_WEEKS,
+  EXTRANEOUS_CATEGORIES,
+  isClearChange,
   type Model,
   type MonthTokens,
   mondayOf,
@@ -12,6 +16,7 @@ import {
   type TrendPoint,
   type ViewChoice,
   type WeekPoint,
+  type WeekSpan,
   WINDOW_DAYS,
   type WindowStats,
   weekdayMon0,
@@ -36,8 +41,6 @@ const WORK_TYPE_LABEL: Record<string, string> = {
   other: "その他",
 };
 const WEEKDAYS = ["月", "火", "水", "木", "金", "土", "日"];
-/** Categorical slots, in the fixed order of the palette. Extra categories take the slots after the known five. */
-const SLOTS = 8;
 
 export interface PageOptions {
   /** How the chart of interventions by category shows a day. Shares by default. */
@@ -54,7 +57,6 @@ export function renderPage(model: Model, opts: PageOptions = {}): string {
           weekly(model),
           categoryChart(model, view),
           trendChart(model),
-          waitTiles(model),
           workTypes(model),
           heatmap(model),
           planUsage(model),
@@ -84,8 +86,8 @@ export function renderPage(model: Model, opts: PageOptions = {}): string {
 <main>
 ${body}
 </main>
+${model.lastDataDate === null && model.problems.length === 0 ? "" : howToRead(model)}
 <footer>
-  <p>待ち時間は、エージェントの返事の終わりから人の次のメッセージまでの時間である。日ごとのデータには日ごとの中央値しか無いので、複数の日をまとめた値は、日ごとの中央値を件数で重み付けした平均にしている。</p>
   <p>この画面は手元の日ごとのデータだけを読み、外部のサーバーには何も送らない。</p>
 </footer>
 </body>
@@ -157,6 +159,10 @@ function viewNav(days: RangeChoice, current: ViewChoice): string {
 
 // ---- autonomy week by week ----
 
+/**
+ * The lead section: the answer to whether the initiatives made the agents run longer on their own, the numbers
+ * the rest of the page is read against, and the two weekly charts drawn in the accent color.
+ */
 function weekly(model: Model): string {
   const weeks = model.weeks;
   if (weeks.length === 0) return "";
@@ -172,9 +178,9 @@ function weekly(model: Model): string {
   const last = done.at(-1);
   const before = done.at(-2);
   const now = weeks.at(-1)?.partial ? weeks.at(-1) : undefined;
-  const facts: [string, string][] = [];
+  const facts: [string, string, string?][] = [];
   if (hasPrs) {
-    if (last) facts.push([`先週（${span(last)}）`, fmtPer100(per100(last))]);
+    if (last) facts.push([`介入 100 回あたりの PR、先週（${span(last)}）`, fmtPer100(per100(last))]);
     if (before) facts.push([`その前の週（${span(before)}）`, fmtPer100(per100(before))]);
     if (now) facts.push([`今週（途中、${now.days} 日分）`, fmtPer100(per100(now))]);
     if (last?.pr)
@@ -183,13 +189,19 @@ function weekly(model: Model): string {
         `${fmtShare(last.pr.autoShare)}（${last.pr.merged - last.pr.manual}/${last.pr.merged} 件）`,
       ]);
   }
+  facts.push(waitFact(model));
 
   const prChart = hasPrs
-    ? `<h3 class="flush">介入 100 回あたりのマージされた PR</h3>
-<dl class="facts">${facts.map(([k, v]) => `<div><dt>${esc(k)}</dt><dd>${esc(v)}</dd></div>`).join("")}</dl>
-${weekPlot(weeks, per100, "var(--s1)", niceScale(Math.max(0, ...weeks.map((w) => per100(w) ?? 0))), model.weekInitiatives, (w, v) => `${weekLabel(w)} 介入 100 回あたりの PR ${fmtPer100(v)}（PR ${w.pr?.merged ?? 0} 件、介入 ${w.pr?.interventions ?? 0} 回）`, "")}`
-    : `<h3 class="flush">介入 100 回あたりのマージされた PR</h3>
-<p class="note">GitHub の成果がまだ記録されていない。設定で <code>github.enabled</code> を有効にして <code>kanten collect</code> を実行すると、マージされた PR を数える。</p>`;
+    ? weekPlot(
+        weeks,
+        per100,
+        niceScale(Math.max(0, ...weeks.map((w) => per100(w) ?? 0))),
+        model.weekInitiatives,
+        (w, v) =>
+          `${weekLabel(w)} 介入 100 回あたりの PR ${fmtPer100(v)}（PR ${w.pr?.merged ?? 0} 件、介入 ${w.pr?.interventions ?? 0} 回）`,
+        "",
+      )
+    : `<p class="note">GitHub の成果がまだ記録されていない。設定で <code>github.enabled</code> を有効にして <code>kanten collect</code> を実行すると、マージされた PR を数える。</p>`;
 
   const table = dataTable(
     [
@@ -214,33 +226,105 @@ ${weekPlot(weeks, per100, "var(--s1)", niceScale(Math.max(0, ...weeks.map((w) =>
     ]),
   );
   const first = weeks[0] as WeekPoint;
+  const answer = autonomyAnswer(model);
   return sec(
     "h-weekly-trend",
     "自動化の進み具合",
-    `${prChart}
-<h3>自走度（介入 1 回あたりのエージェントのターン）</h3>
+    `<p class="answer">${answer.main}</p>
+${answer.sub ? `<p class="answer-sub">${answer.sub}</p>` : ""}
+<dl class="facts">${facts
+      .map(
+        ([k, v, extra]) =>
+          `<div><dt>${esc(k)}</dt><dd>${esc(v)}</dd>${extra ? `<dd class="delta">${extra}</dd>` : ""}</div>`,
+      )
+      .join("")}</dl>
+<div class="charts">
+<div><h3>介入 100 回あたりのマージされた PR</h3>
+${prChart}</div>
+<div><h3>自走度（介入 1 回あたりのエージェントのターン）</h3>
 ${weekPlot(
   weeks,
   (w) => w.autonomy,
-  "var(--s1)",
   niceScale(Math.max(0, ...weeks.map((w) => w.autonomy ?? 0))),
   model.weekInitiatives,
   (w, v) => `${weekLabel(w)} 自走度 ${fmtAuto(v)}（介入 ${w.interventions} 回）`,
-  " short",
-)}
-<p class="note">週は月曜から日曜までで、点はその週の介入をまとめた値である（移動平均ではない）。白抜きの点と破線は、まだ終わっていない今週の値である。</p>
-${
-  hasPrs
-    ? `<p class="note">PR は GitHub でマージされた自分の PR だけを数える。資料作りや調査のように PR にならない仕事は入らない。GitHub の成果が記録されていない日は、分母の介入にも入れない。成果が 1 日も記録されていない週は「—」にして線を切る。PR が 0 件の週は 0 とし、手動でないマージ（自動マージやマージキューによるもの）の割合は「—」にする。</p>`
-    : ""
-}
-${initiativeList(model.weekInitiatives)}
+  "",
+)}</div>
+</div>
+${initiativeList(allInitiatives(model))}
 ${table}`,
     {
-      aside: `<p class="span">週ごと（月曜から）</p><p class="span">${esc(first.from)} 〜 ${esc(model.today)}</p>`,
+      aside: `<p class="span">週ごと（月曜から）、${esc(first.from)} 〜 ${esc(model.today)}</p>`,
       cls: "lead",
     },
   );
+}
+
+/** Every initiative on the page once: the weekly charts may reach back before the range, the daily ones not. */
+function allInitiatives(model: Model): NumberedInitiative[] {
+  const byN = new Map<number, NumberedInitiative>();
+  for (const i of [...model.weekInitiatives, ...model.initiatives]) byN.set(i.n, i);
+  return [...byN.values()].sort((a, b) => a.n - b.n);
+}
+
+/**
+ * One sentence that answers whether autonomy went up after an initiative, built from the weekly values, and one
+ * that says what was compared. HTML.
+ */
+export function autonomyAnswer(model: Model): { main: string; sub: string } {
+  const fmt = (v: number) => fmtNum(v, 1);
+  const weeksText = (s: WeekSpan) => `${s.weeks} 週（${shortDate(s.from)}〜${shortDate(s.to)}）`;
+  const effects = model.effects;
+  const compared = effects.filter((e) => e.before !== null && e.after !== null);
+  const latest = compared.at(-1);
+  const pending = effects
+    .filter((e) => e.initiative.n > (latest?.initiative.n ?? 0))
+    .map((e) =>
+      e.after === null
+        ? `施策 ${e.initiative.n}（${shortDate(e.initiative.date)}）は、あとの週がまだ終わっていないので比べていない。`
+        : `施策 ${e.initiative.n}（${shortDate(e.initiative.date)}）は、前の週のデータが無いので比べていない。`,
+    );
+  if (latest?.before && latest.after) {
+    const { initiative: ini, before, after } = latest;
+    const b = fmt(before.autonomy);
+    const a = fmt(after.autonomy);
+    const moved =
+      a === b || !isClearChange(before.autonomy, after.autonomy)
+        ? `ほぼ変わらない（${b} から ${a}）`
+        : ` ${b} から ${a} に${after.autonomy > before.autonomy ? "上がった" : "下がった"}`;
+    return {
+      main: esc(`施策 ${ini.n} のあと、自走度は${moved}。`),
+      sub: esc(
+        [
+          `施策 ${ini.n} は ${shortDate(ini.date)} の「${ini.name}」。前の ${weeksText(before)}と、あとの ${weeksText(after)}を比べた。`,
+          ...pending,
+        ].join(""),
+      ),
+    };
+  }
+  if (pending.length > 0) {
+    const e = effects.at(-1) as AutonomyEffect;
+    const head = `施策 ${e.initiative.n}（${shortDate(e.initiative.date)}）`;
+    return {
+      main: esc(
+        e.after === null
+          ? `${head}のあとの週がまだ終わっていないので、自走度の前後はまだ比べられない。`
+          : `${head}より前の週のデータが無いので、自走度の前後を比べられない。`,
+      ),
+      sub: esc(pending.slice(0, -1).join("")),
+    };
+  }
+  const lastWeek = model.weeks.filter((w) => !w.partial && w.autonomy !== null).at(-1);
+  const hint = `設定の <code>initiatives</code> に施策の日付と名前を書くと、その前後の週の自走度を比べてここに書く。`;
+  if (!lastWeek || lastWeek.autonomy === null) {
+    return { main: "終わった週のデータがまだ無いので、自走度は比べられない。", sub: hint };
+  }
+  return {
+    main: esc(
+      `施策が登録されていない。直近の終わった週（${shortDate(lastWeek.from)}〜${shortDate(lastWeek.to)}）の自走度は ${fmt(lastWeek.autonomy)}。`,
+    ),
+    sub: hint,
+  };
 }
 
 /**
@@ -250,13 +334,14 @@ ${table}`,
 function weekPlot(
   weeks: WeekPoint[],
   value: (w: WeekPoint) => number | null,
-  color: string,
   scale: { max: number; ticks: number[] },
   initiatives: NumberedInitiative[],
   tip: (w: WeekPoint, v: number) => string,
   cls: string,
 ): string {
   const n = weeks.length;
+  // The weekly charts are the only marks in the accent color.
+  const color = "var(--accent)";
   const y = (v: number) => round2(100 - (Math.min(v, scale.max) / scale.max) * 100);
   let solid = "";
   let dashed = "";
@@ -295,52 +380,32 @@ function weekPlot(
   );
 }
 
-/** The wait times, compared week on week. */
-function waitTiles(model: Model): string {
+/**
+ * The wait time of the last 7 days as a fact of the lead row. A change gets an arrow and the accent only when it is
+ * a clear one (`isClearChange`); otherwise the line says the value stayed about the same.
+ */
+function waitFact(model: Model): [string, string, string] {
   const h = model.headline;
-  return sec(
-    "h-more",
-    "待ち時間",
-    `<div class="tiles">${tile(
-      "待ち時間（中央値）",
-      h.waitMedianMs,
-      fmtDuration,
-      (d) => signedWith(d, fmtDuration(Math.abs(d)), fmtDuration(0)),
-      "down",
-    )}</div>`,
-    {
-      aside: `<p class="span">直近 ${WINDOW_DAYS} 日と前の ${WINDOW_DAYS} 日</p><p class="span">${esc(h.week.from)} 〜 ${esc(h.week.to)}</p>`,
-    },
-  );
+  const d = h.waitMedianMs;
+  const label = `待ち時間の中央値、直近 ${WINDOW_DAYS} 日（${shortDate(h.week.from)}〜${shortDate(h.week.to)}）`;
+  const value = d.current === null ? "—" : fmtDuration(d.current);
+  if (d.previous === null) return [label, value, "前の 7 日のデータなし"];
+  const was = `前の ${WINDOW_DAYS} 日 ${esc(fmtDuration(d.previous))}`;
+  if (d.current === null) return [label, value, was];
+  const diff = d.current - d.previous;
+  const shown = fmtDuration(Math.abs(diff));
+  if (shown === fmtDuration(0) || !isClearChange(d.previous, d.current)) return [label, value, `${was}、ほぼ同じ`];
+  const longer = diff > 0;
+  return [
+    label,
+    value,
+    `<span class="moved"><span aria-hidden="true">${longer ? "↑" : "↓"}</span> ${esc(shown)}${longer ? "長い" : "短い"}</span>（${was}）`,
+  ];
 }
 
 /** `22 時〜翌 3 時` for a window that wraps past midnight, `0 時〜6 時` for one that does not. */
 export function hoursLabel(w: { from: number; to: number }): string {
   return `${w.from} 時〜${w.from > w.to ? "翌 " : ""}${w.to} 時`;
-}
-
-function tile(
-  label: string,
-  d: Delta,
-  fmt: (v: number) => string,
-  fmtDelta: (d: number) => string,
-  better: "up" | "down",
-): string {
-  const value = d.current === null ? "—" : fmt(d.current);
-  let delta = `<span class="delta">前の週のデータなし</span>`;
-  if (d.current !== null && d.previous !== null) {
-    const diff = d.current - d.previous;
-    // A change too small to show in the shown digits is no change.
-    const shown = fmtDelta(diff);
-    const flat = shown.startsWith("±");
-    const tone = flat ? "flat" : diff < 0 === (better === "down") ? "good" : "bad";
-    // `±` already says there is no change; only a rise or a fall gets an arrow.
-    const arrow = flat ? "" : `<span aria-hidden="true">${diff > 0 ? "↑" : "↓"}</span> `;
-    delta = `<span class="delta ${tone}">${arrow}${esc(shown)}<span class="was">（前の週 ${esc(fmt(d.previous))}）</span></span>`;
-  } else if (d.previous !== null) {
-    delta = `<span class="delta">前の週 ${esc(fmt(d.previous))}</span>`;
-  }
-  return `<div class="tile"><div class="tile-label">${esc(label)}</div><div class="tile-value">${esc(value)}</div>${delta}</div>`;
 }
 
 // ---- interventions by category ----
@@ -359,7 +424,7 @@ function categoryChart(model: Model, view: ViewChoice): string {
         .filter((c) => (b.byCategory[c] ?? 0) > 0)
         .map(
           (c) =>
-            `<span class="seg" style="height:${pct((b.byCategory[c] ?? 0) / total)};background:${colorOf(cats, c)}"></span>`,
+            `<span class="seg" style="height:${pct((b.byCategory[c] ?? 0) / total)};background:${colorOf(c)}"></span>`,
         )
         .join("");
       const tip = [
@@ -375,7 +440,7 @@ function categoryChart(model: Model, view: ViewChoice): string {
     })
     .join("");
   const legend = `<ul class="legend">${cats
-    .map((c) => `<li><span class="key" style="background:${colorOf(cats, c)}"></span>${esc(catLabel(c))}</li>`)
+    .map((c) => `<li><span class="key" style="background:${colorOf(c)}"></span>${esc(catLabel(c))}</li>`)
     .join("")}</ul>`;
   const cell = (b: Model["bars"][number], n: number) =>
     share ? (b.interventions === 0 ? "—" : fmtPct(n / b.interventions)) : String(n);
@@ -394,8 +459,6 @@ ${plotFrame(
   model.initiatives,
   share ? fmtPct : (v) => fmtNum(v, 0),
 )}
-${share ? `<p class="note">介入が ${model.kpi.lowDayInterventions} 件未満の日は薄く表示する。</p>` : ""}
-${initiativeList(model.initiatives)}
 ${table}`,
     { aside: viewNav(model.range.days, view) },
   );
@@ -443,10 +506,10 @@ interface Series {
 }
 
 const SHARE_SERIES: Series[] = [
-  { key: "extraneousShare", label: "余計な介入の割合", color: "var(--s2)" },
-  { key: "lateNightShare", label: "深夜の介入の割合", color: "var(--s7)" },
+  { key: "extraneousShare", label: "余計な介入の割合", color: "var(--x2)" },
+  { key: "lateNightShare", label: "深夜の介入の割合", color: "var(--ink)" },
 ];
-const AUTONOMY_SERIES: Series[] = [{ key: "autonomy", label: "自走度", color: "var(--s1)" }];
+const AUTONOMY_SERIES: Series[] = [{ key: "autonomy", label: "自走度", color: "var(--ink)" }];
 
 function trendChart(model: Model): string {
   const t = model.trend;
@@ -483,13 +546,11 @@ function trendChart(model: Model): string {
   return sec(
     "h-trend",
     "比率と自走度の推移",
-    `<p class="note">線は ${WINDOW_DAYS} 日の移動平均（${WINDOW_DAYS} 日の介入をまとめた割合）、点はその日の値である。介入が ${model.kpi.lowDayInterventions} 件未満の日の点は薄く表示する。軸の上端を超える点は、上端に ▲ で示す。</p>
-<h3>割合</h3>
+    `<h3 class="flush">割合</h3>
 ${lineLegend(shareSeries)}
 ${linePlot(t, shareSeries, { max: 1, ticks: [0, 0.25, 0.5, 0.75, 1] }, model.initiatives, fmtPct, fmtRatio)}
 <h3>自走度（介入 1 回あたりのエージェントのターン）</h3>
 ${linePlot(t, AUTONOMY_SERIES, niceScale(autoMax), model.initiatives, (v) => fmtNum(v, 1), fmtAuto)}
-${initiativeList(model.initiatives)}
 ${table}`,
   );
 }
@@ -563,6 +624,51 @@ function initiativeList(initiatives: NumberedInitiative[]): string {
     .join("")}</ol>`;
 }
 
+// ---- how to read the page ----
+
+/**
+ * How to read the charts, in one place at the end of the page. The sections keep only what is true of them alone,
+ * such as how to start recording data they do not have yet.
+ */
+function howToRead(model: Model): string {
+  const hasPrs = model.weeks.some((w) => w.pr !== null);
+  const items: [string, string][] = [
+    [
+      "自動化の進み具合",
+      `週は月曜から日曜までで、点はその週の介入をまとめた値である（移動平均ではない）。白抜きの点と破線は、まだ終わっていない今週の値である。施策の前後は、施策の日を含む週を除き、前とあとの終わった週を ${EFFECT_WEEKS} 週まで比べる。前とあとの週は、隣の施策の日で区切る。`,
+    ],
+    [
+      "増減の書き方",
+      `前の値との差が前の値の ${Math.round(CLEAR_CHANGE * 100)}% に届いたときだけ「上がった」「下がった」と書き、矢印と色を付ける。それより小さい動きは「ほぼ変わらない」「ほぼ同じ」と書く。`,
+    ],
+    ...(hasPrs
+      ? ([
+          [
+            "マージされた PR",
+            "PR は GitHub でマージされた自分の PR だけを数える。資料作りや調査のように PR にならない仕事は入らない。GitHub の成果が記録されていない日は、分母の介入にも入れない。成果が 1 日も記録されていない週は「—」にして線を切る。PR が 0 件の週は 0 とし、手動でないマージ（自動マージやマージキューによるもの）の割合は「—」にする。",
+          ],
+        ] as [string, string][])
+      : []),
+    [
+      "待ち時間",
+      "待ち時間は、エージェントの返事の終わりから人の次のメッセージまでの時間である。日ごとのデータには日ごとの中央値しか無いので、複数の日をまとめた値は、日ごとの中央値を件数で重み付けした平均にしている。",
+    ],
+    [
+      "日ごとのグラフ",
+      `線は ${WINDOW_DAYS} 日の移動平均（${WINDOW_DAYS} 日の介入をまとめた割合）、点はその日の値である。介入が ${model.kpi.lowDayInterventions} 件未満の日は、その日の点と、割合で見るときの棒を薄く表示する。軸の上端を超える点は、上端に ▲ で示す。丸の中の数字は施策の日で、施策の名前は上段の一覧にある。`,
+    ],
+    [
+      "利用上限の使用率",
+      "使用率は、プランの利用上限に対する割合である。上限はトークン数では公開されていない。Codex の値は <code>kanten collect</code> を実行したときに取り込む。週の枠の線は記録した使用率をつないだもので、週の枠がリセットされると 0 から始まる。別のアカウントでも使っていると、リセットの時刻が違う枠の線が並ぶ。枠の中では使用率は下がらないので、古い値の記録では線を下げない。表はその日の最後の値で、枠が複数ある日はリセットの早い枠から「/」で区切る。",
+    ],
+    ["トークン", "キャッシュは、キャッシュへの書き込みと読み込みの合計である。"],
+  ];
+  return `<section class="howto" aria-labelledby="h-howto">
+<h2 id="h-howto">読み方</h2>
+<dl>${items.map(([k, v]) => `<div><dt>${esc(k)}</dt><dd>${v}</dd></div>`).join("")}</dl>
+</section>`;
+}
+
 // ---- work types ----
 
 function workTypes(model: Model): string {
@@ -576,7 +682,7 @@ function workTypes(model: Model): string {
         .filter((c) => (r.byCategory[c] ?? 0) > 0)
         .map(
           (c) =>
-            `<span style="width:${pct((r.byCategory[c] ?? 0) / r.interventions)};background:${colorOf(cats, c)}" title="${esc(`${catLabel(c)} ${r.byCategory[c]}`)}"></span>`,
+            `<span style="width:${pct((r.byCategory[c] ?? 0) / r.interventions)};background:${colorOf(c)}" title="${esc(`${catLabel(c)} ${r.byCategory[c]}`)}"></span>`,
         )
         .join("");
       return `<tr><th scope="row">${esc(WORK_TYPE_LABEL[r.workType] ?? r.workType)}</th><td class="n">${r.interventions}</td><td class="n">${fmtPct(r.interventions / total)}</td><td class="n">${r.pushback}</td><td class="n">${fmtPct(r.pushback / r.interventions)}</td><td class="mini-cell"><div class="mini">${bar}</div></td></tr>`;
@@ -627,7 +733,7 @@ ${table}`,
 // ---- plan usage ----
 
 const SOURCE_LABEL: Record<SessionSource, string> = { "claude-code": "Claude Code", codex: "Codex" };
-const SOURCE_COLOR: Record<SessionSource, string> = { "claude-code": "var(--s1)", codex: "var(--s2)" };
+const SOURCE_COLOR: Record<SessionSource, string> = { "claude-code": "var(--ink)", codex: "var(--ink-2)" };
 
 /** The plans' usage limits and the tokens, for people on a flat-rate plan rather than paying per token. */
 function planUsage(model: Model): string {
@@ -648,7 +754,7 @@ function limitTiles(model: Model): string {
     return `<div><h3 class="flush">利用上限の使用率</h3><p class="note">使用率の記録がまだ無い。Claude Code は statusLine から <code>kanten statusline-record</code> を呼ぶと、Codex は設定で <code>codex.enabled</code> を有効にして <code>kanten collect</code> を実行すると記録される。</p></div>`;
   }
   const tz = model.timezone ?? "UTC";
-  const tiles = sources.flatMap((s) =>
+  const rows = sources.flatMap((s) =>
     (
       [
         ["の週の枠", s.sevenDay],
@@ -656,27 +762,23 @@ function limitTiles(model: Model): string {
       ] as const
     ).flatMap(([label, list]) => {
       const name = `${SOURCE_LABEL[s.source]} ${label}`;
-      if (list.length === 0) return [limitTile(name, null, SOURCE_COLOR[s.source], tz)];
-      return list.map((w, i) => limitTile(list.length > 1 ? `${name} ${i + 1}` : name, w, SOURCE_COLOR[s.source], tz));
+      if (list.length === 0) return [limitRow(name, null, tz)];
+      return list.map((w, i) => limitRow(list.length > 1 ? `${name} ${i + 1}` : name, w, tz));
     }),
   );
   const several = sources.some((s) => s.sevenDay.length > 1 || s.fiveHour.length > 1);
-  return `<div><h3 class="flush">利用上限の使用率</h3><div class="tiles">${tiles.join("")}</div>
-<p class="note">使用率は、プランの利用上限に対する割合である。上限はトークン数では公開されていない。${several ? "リセットの時刻が違う枠が同時にあるときは、リセットの早い枠から番号を付けた。2 つのアカウントで使っていると、こうなる。" : ""}Codex の値は <code>kanten collect</code> を実行したときに取り込む。</p></div>`;
+  return `<div><h3 class="flush">利用上限の使用率</h3><ul class="limits">${rows.join("")}</ul>
+${several ? `<p class="note">リセットの時刻が違う枠が同時にあるので、リセットの早い枠から番号を付けた。2 つのアカウントで使っていると、こうなる。</p>` : ""}</div>`;
 }
 
-function limitTile(label: string, w: CurrentLimit | null, color: string, tz: string): string {
-  if (w === null) {
-    return `<div class="tile"><div class="tile-label">${esc(label)}</div><div class="tile-value">—</div><span class="delta">記録なし</span></div>`;
-  }
-  const value = w.reset ? "リセット済み" : `${fmtNum(w.usedPercent, 0)}%`;
-  const detail = w.reset
-    ? `${fmtDateTime(w.resetsAt, tz)} にリセット。その前の値 ${fmtNum(w.usedPercent, 0)}%（${fmtDateTime(w.at, tz)} 時点）`
-    : `リセット ${fmtDateTime(w.resetsAt, tz)}（${fmtDateTime(w.at, tz)} 時点）`;
-  const meter = w.reset
-    ? ""
-    : `<div class="meter" role="img" aria-label="${esc(`${fmtNum(w.usedPercent, 0)}%`)}" style="--c:${color}"><span style="width:${pct(w.usedPercent / 100)}"></span></div>`;
-  return `<div class="tile"><div class="tile-label">${esc(label)}</div><div class="tile-value${w.reset ? " small" : ""}">${esc(value)}</div>${meter}<span class="delta">${esc(detail)}</span></div>`;
+/** `Claude Code の週の枠 48%、12/5（土）09:36 にリセット` and when it was read. */
+function limitRow(label: string, w: CurrentLimit | null, tz: string): string {
+  const name = `<span class="lim-name">${esc(label)}</span>`;
+  if (w === null) return `<li>${name}<span class="lim-text">記録なし</span></li>`;
+  const text = w.reset
+    ? `<strong>リセット済み</strong>、${esc(fmtDateTime(w.resetsAt, tz))} にリセットした。その前の値は ${esc(fmtNum(w.usedPercent, 0))}%<span class="at">（${esc(fmtDateTime(w.at, tz))} 時点）</span>`
+    : `<strong>${esc(fmtNum(w.usedPercent, 0))}%</strong>、${esc(fmtDateTime(w.resetsAt, tz))} にリセット<span class="at">（${esc(fmtDateTime(w.at, tz))} 時点）</span>`;
+  return `<li>${name}<span class="lim-text">${text}</span></li>`;
 }
 
 /** The weekly window's use over the range: a line per window, rising from 0 at its start and dropping at its reset. */
@@ -726,15 +828,14 @@ ${plotFrame(
   model.initiatives,
   (v) => `${v}%`,
 )}
-<p class="note">線は記録した使用率をつないだもので、週の枠がリセットされると 0 から始まる。別のアカウントでも使っていると、リセットの時刻が違う枠の線が並ぶ。枠の中では使用率は下がらないので、古い値の記録では線を下げない。表はその日の最後の値で、枠が 2 つ以上ある日はリセットの早い枠から「/」で区切る。</p>
 ${table}
 </section>`;
 }
 
 const TOKEN_KINDS = [
-  ["input", "入力", "var(--s1)"],
-  ["output", "出力", "var(--s2)"],
-  ["cache", "キャッシュ", "var(--s3)"],
+  ["input", "入力", "var(--ink)"],
+  ["output", "出力", "var(--ink-2)"],
+  ["cache", "キャッシュ", "var(--ink-3)"],
 ] as const;
 
 function tokenChart(model: Model): string {
@@ -792,8 +893,6 @@ ${plotFrame(
   model.initiatives,
   fmtTokens,
 )}
-<p class="note">キャッシュは、キャッシュへの書き込みと読み込みの合計である。</p>
-${initiativeList(model.initiatives)}
 ${table}
 </section>`;
 }
@@ -851,16 +950,15 @@ function dataTable(head: string[], rows: string[][]): string {
 </table></div></details>`;
 }
 
-/** Colors follow the category, not its rank: the known five keep their slots whatever else is shown. */
-function colorOf(categories: string[], c: string): string {
-  if (c === "unclassified") return "var(--neutral)";
-  const known = ["request", "operation", "ack", "pushback", "status"].indexOf(c);
-  if (known !== -1) return `var(--s${known + 1})`;
-  const extra = categories.filter(
-    (x) => !["request", "operation", "ack", "pushback", "status", "unclassified"].includes(x),
-  );
-  const slot = 6 + extra.indexOf(c);
-  return slot <= SLOTS ? `var(--s${slot})` : "var(--neutral)";
+/**
+ * Colors follow the category, not its rank. New requests and decisions are the ink; the four kinds of extraneous
+ * interventions are steps of one hue, so that how much of a bar is not ink reads as how much was extraneous.
+ * Categories the bundled classifier does not return are neutral.
+ */
+function colorOf(c: string): string {
+  const step = EXTRANEOUS_CATEGORIES.indexOf(c as (typeof EXTRANEOUS_CATEGORIES)[number]);
+  if (c === "request") return "var(--ink)";
+  return step === -1 ? "var(--neutral)" : `var(--x${step + 1})`;
 }
 
 function catLabel(c: string): string {
@@ -905,11 +1003,6 @@ function fmtNum(v: number, digits: number): string {
   return v.toFixed(digits).replace(/\.0+$/, "");
 }
 
-/** `±` when the shown size reads as zero, so that a rounded-away change does not look like a rise or a fall. */
-function signedWith(v: number, size: string, zero: string): string {
-  return `${size === zero ? "±" : v < 0 ? "−" : "+"}${size}`;
-}
-
 function pct(f: number): string {
   return `${Math.round(f * 10000) / 100}%`;
 }
@@ -932,58 +1025,95 @@ export function esc(s: string): string {
   return s.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 }
 
-const FAVICON = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><rect x="1" y="9" width="3" height="6" rx="1" fill="#257de0"/><rect x="6.5" y="5" width="3" height="10" rx="1" fill="#257de0"/><rect x="12" y="1" width="3" height="14" rx="1" fill="#257de0"/></svg>`;
+/**
+ * The two color schemes the owner chooses between. Both share the ink and the surfaces; they differ in the one
+ * accent, used only for the weekly lines of the lead section, and in the hue whose four steps are the extraneous
+ * interventions. Each was checked with the dataviz validator in light and dark: the accent and the middle step as
+ * categorical colors, the steps as an ordinal ramp.
+ *
+ * - `ai`（墨と藍）: an indigo accent; the extraneous interventions in a red-brown ochre.
+ * - `shu`（墨と朱）: a vermilion accent; the extraneous interventions in a grey-blue.
+ */
+const SCHEMES = {
+  ai: {
+    light: { accent: "#2750a2", accentText: "#2750a2", x: ["#80430c", "#9d5c2c", "#ba7747", "#d79263"] },
+    dark: { accent: "#699ce8", accentText: "#699ce8", x: ["#de9969", "#c07d4d", "#a36232", "#874814"] },
+  },
+  shu: {
+    light: { accent: "#da4528", accentText: "#c4391e", x: ["#015d82", "#1c77a3", "#3e93bf", "#5cafdd"] },
+    dark: { accent: "#ee6a4a", accentText: "#ee6a4a", x: ["#62b5e4", "#4599c6", "#257da9", "#02628a"] },
+  },
+} as const;
+
+/** The scheme in use. 墨と藍 until the owner picks one; see the pull request that added the two. */
+const SCHEME: keyof typeof SCHEMES = "ai";
+
+function schemeVars(mode: "light" | "dark"): string {
+  const s = SCHEMES[SCHEME][mode];
+  return `--accent:${s.accent};--accent-text:${s.accentText};${s.x.map((c, i) => `--x${i + 1}:${c}`).join(";")}`;
+}
+
+const FAVICON = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><rect x="1" y="9" width="3" height="6" rx="1" fill="#23272c"/><rect x="6.5" y="5" width="3" height="10" rx="1" fill="#23272c"/><rect x="12" y="1" width="3" height="14" rx="1" fill="${SCHEMES[SCHEME].light.accent}"/></svg>`;
 
 /*
- * The page is an instrument's readout: only the data has color, and everything around it is drawn in one ink.
- * Data colors are the categorical and sequential steps of the dataviz reference palette, validated against these
- * surfaces in light and dark. Sections are not boxed: a heading column on the left, the content on the right, one
- * rule between them.
+ * The page is drawn in one ink, as on paper. The ink also draws the data that needs no attention; one hue in four
+ * steps carries the extraneous interventions, and the accent is kept for the weekly lines at the top. The heatmap
+ * is the ink in five steps. The logo and the section headings are set in a Mincho face, the rest in a Gothic one,
+ * both from the fonts on the machine: the page loads no web font.
+ *
+ * The lead section runs the full width and large; the sections below it are for reference, with the heading in a
+ * left column, smaller type and shorter charts.
  */
 const CSS = `
-:root{color-scheme:light;--bg:#ffffff;--surface:#ffffff;--surface-2:#eef0f3;--text:#1f2633;--text-2:#5b6472;--line:#dde1e6;
---s1:#257de0;--s2:#f47230;--s3:#00b894;--s4:#f2a600;--s5:#ee7fac;--s6:#008a17;--s7:#6a4ce2;--s8:#ec4647;--neutral:#a3a3a3;
---seq:#257de0;--h1:#84b9f3;--h2:#519ced;--h3:#2370cd;--h4:#1757ac;--h5:#0e3d7e;--good:#006c10;--bad:#b42324}
-@media (prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#151a21;--surface:#151a21;--surface-2:#222a33;--text:#e6e9ee;--text-2:#9aa3b0;--line:#2c333d;
---s1:#338ced;--s2:#e76624;--s3:#00a888;--s4:#d28e05;--s5:#e24d8b;--s6:#0aac23;--s7:#9887ef;--s8:#eb6263;--neutral:#6b6b6b;
---seq:#338ced;--h1:#1757ac;--h2:#2370cd;--h3:#519ced;--h4:#84b9f3;--h5:#cce3fd;--good:#4cc45f;--bad:#f07a7b}}
+:root{color-scheme:light;--bg:#ffffff;--surface:#ffffff;--surface-2:#edeef1;--text:#23272c;--text-2:#5e646c;--line:#dcdee2;
+--ink:#23272c;--ink-2:#626975;--ink-3:#a4abb8;--neutral:#cfd1d4;
+--h1:#a4abb8;--h2:#828a96;--h3:#626975;--h4:#444b56;--h5:#282e38;${schemeVars("light")};
+--serif:"Hiragino Mincho ProN","Yu Mincho","YuMincho","BIZ UDPMincho","Noto Serif JP","Noto Serif CJK JP",serif}
+@media (prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#151a21;--surface:#151a21;--surface-2:#21262d;--text:#dadee5;--text-2:#9fa5ae;--line:#2d3137;
+--ink:#dadee5;--ink-2:#8b939f;--ink-3:#4c535e;--neutral:#3b3d40;
+--h1:#4c535e;--h2:#6b727e;--h3:#8b939f;--h4:#adb5c1;--h5:#d0d8e5;${schemeVars("dark")}}}
 *{box-sizing:border-box}
-body{margin:0 auto;background:var(--bg);color:var(--text);font:15px/1.7 "BIZ UDPGothic","Hiragino Sans","Noto Sans JP","Noto Sans CJK JP",system-ui,sans-serif;padding:24px 24px 32px;max-width:1200px}
+body{margin:0 auto;background:var(--bg);color:var(--text);font:15px/1.7 "BIZ UDPGothic","Hiragino Sans","Noto Sans JP","Noto Sans CJK JP",system-ui,sans-serif;padding:28px 28px 32px;max-width:1200px}
 @media (max-width:540px){body{padding:16px}}
-h1{font-size:1.6rem;line-height:1.2;margin:0;font-weight:700;letter-spacing:.01em}
-h2{font-size:1rem;line-height:1.5;margin:0;font-weight:700}
-h3{font-size:.9rem;margin:1.25rem 0 .5rem;font-weight:700}
+h1{font-family:var(--serif);font-size:2.4rem;line-height:1;margin:0;font-weight:700;letter-spacing:.02em}
+h2{font-family:var(--serif);font-size:1rem;line-height:1.5;margin:0;font-weight:700}
+h3{font-size:.85rem;margin:1rem 0 .4rem;font-weight:700}
 .sub,.meta,.note,footer{color:var(--text-2);font-size:.85rem;margin:0}
-.note,footer p{max-width:46em}
+.sub{margin-top:.4rem}
+.note{max-width:46em}
 .note + .note{margin-top:.5rem}
 .top{display:flex;flex-wrap:wrap;gap:.75rem;justify-content:space-between;align-items:flex-end}
-.meta{margin:.5rem 0 1.25rem}
+.meta{margin:.6rem 0 1.5rem}
 a:focus-visible,summary:focus-visible{outline:2px solid var(--text);outline-offset:2px}
-.sec{display:grid;grid-template-columns:12rem minmax(0,1fr);gap:.75rem 2.5rem;padding:1.75rem 0;border-top:1px solid var(--line);min-width:0}
+.sec{display:grid;grid-template-columns:11rem minmax(0,1fr);gap:.5rem 2.5rem;padding:1.1rem 0;border-top:1px solid var(--line);min-width:0;font-size:.93rem}
 .sec-head{display:flex;flex-direction:column;gap:.5rem;align-items:flex-start}
 .sec-body{min-width:0}
 .span{margin:0;color:var(--text-2);font-size:.8rem;font-variant-numeric:tabular-nums}
-@media (max-width:860px){.sec{grid-template-columns:minmax(0,1fr);padding:1.25rem 0}.sec-head{flex-direction:row;flex-wrap:wrap;justify-content:space-between;align-items:baseline}}
-.sec.lead{border-top:2px solid var(--text)}
-.sec.warn{border-top:2px solid var(--bad)}
+@media (max-width:860px){.sec{grid-template-columns:minmax(0,1fr)}.sec-head{flex-direction:row;flex-wrap:wrap;justify-content:space-between;align-items:baseline}}
+.sec.lead{grid-template-columns:minmax(0,1fr);border-top:2px solid var(--text);padding:1.25rem 0 2.25rem;font-size:1rem}
+.sec.lead .sec-head{flex-direction:row;flex-wrap:wrap;justify-content:space-between;align-items:baseline}
+.sec.lead h2{font-size:1.7rem;line-height:1.3}
+.sec.warn{border-top:2px solid var(--text)}
+.answer{font-size:1.45rem;line-height:1.5;font-weight:700;margin:.25rem 0 .35rem;max-width:30em}
+.answer-sub{color:var(--text-2);font-size:.85rem;margin:0 0 1.25rem;max-width:52em}
+@media (max-width:540px){h1{font-size:2rem}.sec.lead h2{font-size:1.4rem}.answer{font-size:1.2rem}}
+.charts{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,26rem),1fr));gap:.5rem 2.5rem}
 .range{display:flex;border:1px solid var(--line);border-radius:6px;overflow:hidden}
 .range a{padding:.25rem .7rem;color:var(--text);text-decoration:none;font-size:.85rem;border-left:1px solid var(--line)}
 .range a:first-child{border-left:0}
 .range a[aria-current]{background:var(--text);color:var(--bg)}
-.tiles + .note{margin-top:.75rem}
-.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,13rem),1fr));gap:1rem 0}
-.tile{border-left:1px solid var(--line);padding:0 1.25rem;min-width:0}
-@media (max-width:540px){.tiles{grid-template-columns:1fr 1fr}.tile{padding:0 .75rem}.tile-value{font-size:1.6rem!important}}
-.tile-label{font-size:.85rem;color:var(--text-2);line-height:1.5}
-.tile-value{font-size:2.4rem;font-weight:600;line-height:1.25;margin:.15rem 0 .1rem;letter-spacing:-.01em}
-.lead .tile-value{font-size:2.8rem}
-.delta{font-size:.8rem;color:var(--text-2);display:block}
-.delta.good{color:var(--good)}.delta.bad{color:var(--bad)}
-.was{color:var(--text-2)}
-.legend{display:flex;flex-wrap:wrap;gap:.25rem 1rem;list-style:none;padding:0;margin:0 0 .75rem;font-size:.85rem}
+.facts{display:flex;flex-wrap:wrap;gap:.75rem 2.25rem;margin:0 0 .5rem}
+.facts div{min-width:7rem;max-width:20rem}
+.facts dt{font-size:.8rem;color:var(--text-2);line-height:1.5}
+.facts dd{margin:0;font-weight:600;font-size:1.1rem}
+.lead .facts dd{font-size:1.6rem;line-height:1.35}
+.facts dd.delta,.lead .facts dd.delta{font-size:.8rem;font-weight:400;color:var(--text-2);line-height:1.5}
+.moved{color:var(--accent-text);font-weight:600}
+.legend{display:flex;flex-wrap:wrap;gap:.25rem 1rem;list-style:none;padding:0;margin:0 0 .5rem;font-size:.8rem}
 .key{display:inline-block;width:.75rem;height:.75rem;border-radius:2px;margin-right:.35rem;vertical-align:-1px}
 .plot-wrap{padding-left:2.75rem}
-.plot{position:relative;height:220px;border-bottom:1px solid var(--text-2)}
+.plot{position:relative;height:150px;border-bottom:1px solid var(--text-2);margin-top:1.15rem}
+.lead .plot{height:220px}
 .tick{position:absolute;left:0;right:0;border-top:1px solid var(--line)}
 .tick span{position:absolute;right:100%;transform:translateY(-50%);padding-right:.4rem;font-size:.75rem;color:var(--text-2);white-space:nowrap;font-variant-numeric:tabular-nums}
 .bars{position:absolute;inset:0;display:grid;grid-template-columns:repeat(var(--n),1fr);column-gap:2px;align-items:stretch}
@@ -993,52 +1123,57 @@ a:focus-visible,summary:focus-visible{outline:2px solid var(--text);outline-offs
 .key.line{height:2px;width:1rem;vertical-align:4px;border-radius:1px}
 .lines{position:absolute;inset:0;width:100%;height:100%;overflow:visible}
 .lines path{fill:none;stroke-width:2;vector-effect:non-scaling-stroke;stroke-linejoin:round;stroke-linecap:round}
+.lead .lines path{stroke-width:2.5}
 .pts{position:absolute;inset:0}
-.pt{position:absolute;width:12px;height:12px;margin:0 0 -6px -6px;border-radius:50%;border:2px solid var(--surface)}
+.pt{position:absolute;width:10px;height:10px;margin:0 0 -5px -5px;border-radius:50%;border:2px solid var(--surface)}
+.lead .pt{width:12px;height:12px;margin:0 0 -6px -6px}
 .pt.low{opacity:.3}
 .pt.open{background:var(--surface)}
-.plot.short{height:140px}
 .lines path.dash{stroke-dasharray:4 4}
 .pt.over{width:0;height:0;border-radius:0;background:none!important;border:5px solid transparent;border-top:0;border-bottom:9px solid var(--text-2);margin:0 0 -2px -5px}
 .seg{display:block;border-top:2px solid var(--surface)}
 .col .seg:last-child{border-radius:4px 4px 0 0}
-.mark{position:absolute;top:-6px;bottom:0;border-left:1px solid var(--text);pointer-events:auto}
+.mark{position:absolute;top:-6px;bottom:0;border-left:1px solid var(--text-2);pointer-events:auto}
 .mark span{position:absolute;top:-.6rem;left:-.6rem;width:1.2rem;height:1.2rem;border-radius:50%;background:var(--text);color:var(--bg);font-size:.7rem;display:grid;place-items:center}
 .xaxis{display:grid;grid-template-columns:repeat(var(--n),1fr);font-size:.75rem;color:var(--text-2);height:1.4rem;font-variant-numeric:tabular-nums}
 .xaxis span{white-space:nowrap;overflow:visible;text-align:center;width:0;justify-self:center;display:flex;justify-content:center}
 .initiatives{list-style:none;padding:0;margin:.75rem 0 0;font-size:.85rem;display:grid;gap:.25rem}
 .num{display:inline-grid;place-items:center;width:1.2rem;height:1.2rem;border-radius:50%;background:var(--text);color:var(--bg);font-size:.7rem;margin-right:.4rem}
-details{margin-top:.75rem;font-size:.85rem}
+details{margin-top:.6rem;font-size:.85rem}
 summary{cursor:pointer;color:var(--text-2)}
 .table-wrap{overflow-x:auto;-webkit-overflow-scrolling:touch}
 table{border-collapse:collapse;width:100%;font-size:.85rem;font-variant-numeric:tabular-nums}
-th,td{padding:.4rem .5rem;border-bottom:1px solid var(--line);text-align:left;white-space:nowrap}
+th,td{padding:.35rem .5rem;border-bottom:1px solid var(--line);text-align:left;white-space:nowrap}
 thead th{color:var(--text-2);font-weight:400;border-bottom-color:var(--text-2)}
 tbody th{font-weight:400}
 .n{text-align:right}
 .dir{display:block;font-size:.75rem;color:var(--text-2);overflow-wrap:anywhere;font-weight:400}
-@media (max-width:540px){.mini-cell{display:none}th,td{padding:.4rem .3rem}}
+@media (max-width:540px){.mini-cell{display:none}th,td{padding:.35rem .3rem}}
 .data th,.data td{padding:.2rem .5rem}
 .mini-cell{width:30%;min-width:8rem}
 .mini{display:flex;height:8px;border-radius:4px;overflow:hidden;gap:2px}
 .mini span{display:block;min-width:2px}
-.heat{display:grid;grid-template-columns:1.6rem repeat(24,minmax(0,1fr));gap:2px;font-size:.7rem;color:var(--text-2)}
+.heat{display:grid;grid-template-columns:1.6rem repeat(24,minmax(0,1fr));gap:2px;font-size:.7rem;color:var(--text-2);max-width:44rem}
 .hh{text-align:left}
 .wd{align-self:center}
-.cell{aspect-ratio:1;max-height:26px;border-radius:2px;background:var(--surface-2);min-height:9px}
+.cell{aspect-ratio:1;max-height:20px;border-radius:2px;background:var(--surface-2);min-height:9px}
 .l1{background:var(--h1)}.l2{background:var(--h2)}.l3{background:var(--h3)}.l4{background:var(--h4)}.l5{background:var(--h5)}
-.heat-legend{display:flex;align-items:center;gap:3px;justify-content:flex-end;font-size:.75rem;color:var(--text-2);margin-top:.5rem}
+.heat-legend{display:flex;align-items:center;gap:3px;justify-content:flex-start;font-size:.75rem;color:var(--text-2);margin-top:.5rem}
 .heat-legend .cell{width:12px;min-height:12px}
-.facts{display:flex;flex-wrap:wrap;gap:.5rem 2rem;margin:0 0 .75rem}
-.facts div{min-width:7rem}
-.facts dt{font-size:.8rem;color:var(--text-2)}
-.facts dd{margin:0;font-weight:600;font-size:1.1rem}
-.stack{display:grid;gap:2rem}
+.limits{list-style:none;padding:0;margin:0;display:grid;gap:.3rem}
+.limits li{display:grid;grid-template-columns:13rem minmax(0,1fr);gap:0 1rem;padding:.3rem 0;border-bottom:1px solid var(--line)}
+.lim-name{color:var(--text-2)}
+.limits strong{font-weight:700;font-size:1.05rem}
+.at{color:var(--text-2);font-size:.8rem}
+@media (max-width:540px){.limits li{grid-template-columns:minmax(0,1fr)}}
+.stack{display:grid;gap:1.5rem}
 .flush{margin-top:0}
 .note.spaced{margin:.5rem 0 1rem}
-.tile-value.small{font-size:1.25rem;line-height:1.9}
-.meter{height:8px;border-radius:4px;background:color-mix(in srgb,var(--c) 18%,var(--surface));overflow:hidden;margin:.25rem 0 .35rem}
-.meter span{display:block;height:100%;background:var(--c);border-radius:4px}
 code{background:var(--surface-2);padding:0 .3rem;border-radius:4px}
-footer{margin-top:.5rem;padding-top:1.25rem;border-top:1px solid var(--line);display:grid;gap:.25rem}
+.howto{border-top:1px solid var(--line);padding:1.1rem 0}
+.howto h2{margin-bottom:.6rem}
+.howto dl{margin:0;display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,22rem),1fr));gap:.75rem 2.5rem;font-size:.85rem}
+.howto dt{font-weight:700}
+.howto dd{margin:0;color:var(--text-2)}
+footer{padding-top:1rem;border-top:1px solid var(--line)}
 `;

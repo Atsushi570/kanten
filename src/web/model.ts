@@ -313,6 +313,8 @@ export interface Model {
   weeks: WeekPoint[];
   /** Initiatives from the first week shown on, for the weekly chart, which may reach back before the range. */
   weekInitiatives: NumberedInitiative[];
+  /** Autonomy before and after each of `weekInitiatives`, in the same order. */
+  effects: AutonomyEffect[];
   /** Interventions by weekday (0 = Monday) and local hour. */
   heatmap: number[][];
   projects: ProjectRow[];
@@ -332,6 +334,62 @@ export interface Model {
   cost: boolean;
   plan: PlanUsage;
   problems: string[];
+}
+
+/** Finished weeks pooled: agent turns over interventions of all of them. */
+export interface WeekSpan {
+  from: string;
+  to: string;
+  weeks: number;
+  autonomy: number;
+}
+
+/**
+ * Autonomy in the finished weeks before an initiative and in those after it. A week the initiative falls in the
+ * middle of belongs to neither side. Each side takes up to `EFFECT_WEEKS` weeks nearest the initiative and stops at
+ * the initiatives before and after it, so that the weeks after one initiative are the weeks before the next.
+ * A side is null when it has no finished week with interventions.
+ */
+export interface AutonomyEffect {
+  initiative: NumberedInitiative;
+  before: WeekSpan | null;
+  after: WeekSpan | null;
+}
+
+export const EFFECT_WEEKS = 4;
+
+/**
+ * A change counts as a change when it is at least this share of the earlier value. Below it the screen says the
+ * value stayed about the same and shows no arrow, since a week's value moves this much with the mix of work alone.
+ */
+export const CLEAR_CHANGE = 0.1;
+
+export function isClearChange(before: number, after: number): boolean {
+  if (before === 0) return after !== 0;
+  return Math.abs(after - before) / Math.abs(before) >= CLEAR_CHANGE;
+}
+
+export function autonomyEffects(weeks: WeekPoint[], initiatives: NumberedInitiative[]): AutonomyEffect[] {
+  const usable = weeks.filter((w) => !w.partial && w.interventions > 0);
+  const pool = (list: WeekPoint[]): WeekSpan | null => {
+    const first = list[0];
+    const last = list.at(-1);
+    if (!first || !last) return null;
+    const turns = list.reduce((s, w) => s + w.agentTurns, 0);
+    const interventions = list.reduce((s, w) => s + w.interventions, 0);
+    return { from: first.from, to: last.to, weeks: list.length, autonomy: turns / interventions };
+  };
+  return initiatives.map((initiative, i) => {
+    const prev = initiatives[i - 1]?.date;
+    const next = initiatives[i + 1]?.date;
+    const before = usable
+      .filter((w) => w.to < initiative.date && (prev === undefined || w.from >= prev))
+      .slice(-EFFECT_WEEKS);
+    const after = usable
+      .filter((w) => w.from >= initiative.date && (next === undefined || w.to < next))
+      .slice(0, EFFECT_WEEKS);
+    return { initiative, before: pool(before), after: pool(after) };
+  });
 }
 
 /**
@@ -468,6 +526,7 @@ export function buildModel(input: {
   const shown: NumberedInitiative[] = input.initiatives
     .filter((i) => i.date >= firstShown && i.date <= today)
     .map((i, k) => ({ ...i, n: k + 1 }));
+  const weekInitiatives = shown.filter((i) => i.date >= (weeks[0]?.from ?? from));
   // Whether outcomes are shown and what counts as one are decided by the days in view only.
   const inView = dates.flatMap((date) => days.get(date) ?? []);
   const hasOutcomes = inView.some((d) => d.outcomes != null);
@@ -610,7 +669,8 @@ export function buildModel(input: {
       };
     }),
     weeks,
-    weekInitiatives: shown.filter((i) => i.date >= (weeks[0]?.from ?? from)),
+    weekInitiatives,
+    effects: autonomyEffects(weeks, weekInitiatives),
     heatmap,
     projects: projectRows,
     workTypes: workTypeRows,

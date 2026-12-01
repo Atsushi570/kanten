@@ -557,7 +557,7 @@ test("the plan part shows each window's use and reset, the weekly trend and the 
     "プランの利用状況",
     "Claude Code の週の枠",
     "35%",
-    "リセット 12/4（金）06:00",
+    "<strong>35%</strong>、12/4（金）06:00 にリセット",
     "Codex の 5 時間の枠",
     "リセット済み",
     "週の枠の使用率の推移",
