@@ -277,6 +277,27 @@ test("the weekly chart pools each week from Monday, and marks the week in progre
   assert.match(html, /<th scope="row">2026-11-30（途中）<\/th><td class="n">2<\/td><td class="n">80<\/td>/);
 });
 
+/**
+ * The pieces of line the paths of a chart draw, as [x1, y1, x2, y2], by the class of the path. A move draws
+ * nothing, so however a path is written or split, only what it draws is compared.
+ */
+function drawnSegments(html: string): Record<string, number[][]> {
+  const out: Record<string, number[][]> = {};
+  for (const m of html.matchAll(/<path (?:class="(\w+)" )?d="([^"]+)"/g)) {
+    const key = m[1] ?? "solid";
+    out[key] ??= [];
+    const list = out[key];
+    let at: [number, number] | null = null;
+    for (const c of (m[2] as string).matchAll(/([ML])\s*([\d.]+)[\s,]+([\d.]+)/g)) {
+      const p: [number, number] = [Number(c[2]), Number(c[3])];
+      if (c[1] === "L" && at) list.push([...at, ...p]);
+      at = p;
+    }
+  }
+  out.solid ??= [];
+  return out;
+}
+
 test("a week without GitHub data has no PR value, and a week without PRs has no share of merges", () => {
   const model = buildModel({
     load: loaded(
@@ -315,15 +336,12 @@ test("a week without GitHub data has no PR value, and a week without PRs has no 
     html.indexOf("介入 100 回あたりのマージされた PR</h3>"),
     html.indexOf("自走度（介入 1 回あたりのエージェントのターン）</h3>"),
   );
-  // Axis 0 to 20. The solid line breaks at the two weeks without a value: it moves to the week of 11-30
-  // without drawing, and the dashed piece goes from there into the week in progress.
-  assert.deepEqual(
-    [...prChart.matchAll(/<path (?:class="(\w+)" )?d="([^"]+)"/g)].map((m) => [m[1] ?? "solid", m[2]]),
-    [
-      ["solid", "M0.5 0M3.5 100"],
-      ["dash", "M3.5 100L4.5 50"],
-    ],
-  );
+  // Axis 0 to 20. The solid line breaks at the two weeks without a value: nothing is drawn from the week of
+  // 11-09 to the one of 11-30, and the dashed piece goes from there into the week in progress.
+  assert.deepEqual(drawnSegments(prChart), {
+    solid: [],
+    dash: [[3.5, 100, 4.5, 50]],
+  });
   assert.match(
     html,
     /<th scope="row">2026-11-23<\/th><td class="n">1<\/td><td class="n">10<\/td><td class="n">—<\/td>/,
