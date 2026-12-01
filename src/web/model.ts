@@ -178,7 +178,7 @@ export interface WeekPrs {
   interventions: number;
   merged: number;
   manual: number;
-  /** Merged pull requests per 100 interventions. null with no interventions on those days. */
+  /** Merged pull requests per 100 interventions. 0 with no merges; null with merges but no interventions on those days. */
   per100: number | null;
   /** Merges that were not manual over all merges. null with no merges. */
   autoShare: number | null;
@@ -397,7 +397,8 @@ function weeklyPoints(days: Map<string, DailyFile>, today: string, from: string)
       }
     }
     if (pr) {
-      pr.per100 = pr.interventions === 0 ? null : (pr.merged / pr.interventions) * 100;
+      // No merges is 0 also without interventions; merges without interventions have no ratio.
+      pr.per100 = pr.merged === 0 ? 0 : pr.interventions === 0 ? null : (pr.merged / pr.interventions) * 100;
       pr.autoShare = pr.merged === 0 ? null : (pr.merged - pr.manual) / pr.merged;
     }
     // Weeks before the first daily file are left out; empty weeks after it stay, as gaps.

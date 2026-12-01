@@ -283,17 +283,25 @@ test("a week without GitHub data has no PR value, and a week without PRs has no 
       prDay("2026-11-09", 10, 10, [2, 2]),
       // No daily file at all in the week of 2026-11-16: a gap, not a zero.
       prDay("2026-11-23", 10, 10, null),
-      prDay("2026-11-30", 10, 10, [0, 0]),
+      // No interventions and no merges: still 0 merges per 100 interventions.
+      prDay("2026-11-30", 0, 0, [0, 0]),
+      prDay("2026-12-07", 10, 10, [1, 1]),
     ),
-    today: "2026-12-06",
+    today: "2026-12-08",
     range: 28,
     kpi: KPI,
     initiatives: [],
   });
   const w = model.weeks;
   assert.deepEqual(
-    w.map((x) => x.from),
-    ["2026-11-09", "2026-11-16", "2026-11-23", "2026-11-30"],
+    w.map((x) => [x.from, x.partial]),
+    [
+      ["2026-11-09", false],
+      ["2026-11-16", false],
+      ["2026-11-23", false],
+      ["2026-11-30", false],
+      ["2026-12-07", true],
+    ],
   );
   assert.equal(w[1]?.days, 0);
   assert.equal(w[1]?.autonomy, null);
@@ -301,11 +309,21 @@ test("a week without GitHub data has no PR value, and a week without PRs has no 
   assert.equal(w[2]?.pr, null);
   assert.equal(w[3]?.pr?.per100, 0);
   assert.equal(w[3]?.pr?.autoShare, null);
-  // 2026-12-06 is the Sunday: the week has today in it, so it is still in progress.
-  assert.equal(w[3]?.partial, true);
+  assert.equal(w[4]?.pr?.per100, 10);
   const html = renderPage(model);
-  // The line breaks at the weeks without a value: two separate pieces.
-  assert.match(html, /<path d="M0\.5 [\d.]+"/);
+  const prChart = html.slice(
+    html.indexOf("介入 100 回あたりのマージされた PR</h3>"),
+    html.indexOf("自走度（介入 1 回あたりのエージェントのターン）</h3>"),
+  );
+  // Axis 0 to 20. The solid line breaks at the two weeks without a value: it moves to the week of 11-30
+  // without drawing, and the dashed piece goes from there into the week in progress.
+  assert.deepEqual(
+    [...prChart.matchAll(/<path (?:class="(\w+)" )?d="([^"]+)"/g)].map((m) => [m[1] ?? "solid", m[2]]),
+    [
+      ["solid", "M0.5 0M3.5 100"],
+      ["dash", "M3.5 100L4.5 50"],
+    ],
+  );
   assert.match(
     html,
     /<th scope="row">2026-11-23<\/th><td class="n">1<\/td><td class="n">10<\/td><td class="n">—<\/td>/,
