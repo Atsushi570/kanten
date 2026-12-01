@@ -9,15 +9,19 @@ import { fileURLToPath } from "node:url";
 import { DAILY_SCHEMA_VERSION, type Metrics } from "../src/aggregate/daily.ts";
 import { parseConfig } from "../src/config.ts";
 import {
+  autonomyEffects,
   buildModel,
   type DailyFile,
   firstDateNeeded,
+  isClearChange,
   type LoadResult,
   loadDaily,
+  type Model,
   parseRange,
   parseView,
+  type WeekPoint,
 } from "../src/web/model.ts";
-import { esc, fmtDuration, hoursLabel, niceScale, renderPage } from "../src/web/page.ts";
+import { autonomyAnswer, esc, fmtDuration, hoursLabel, niceScale, renderPage } from "../src/web/page.ts";
 import { createWebServer } from "../src/web/server.ts";
 
 function metrics(over: Partial<Metrics> = {}): Metrics {
@@ -133,7 +137,9 @@ test("the wait times compare the last 7 days with the 7 days before", () => {
   assert.deepEqual(h.waitMedianMs, { current: 60_000, previous: Math.round((20 * 60_000 + 8 * 120_000) / 28) });
   assert.equal(model.outcomes, null);
   const html = renderPage(model);
-  assert.match(html, /待ち時間（中央値）<\/div><div class="tile-value">1 分/);
+  assert.match(html, /<dt>待ち時間の中央値、直近 7 日（11\/24〜11\/30）<\/dt><dd>1 分<\/dd>/);
+  // 60 s against 77 s is a clear change, so it gets an arrow and says which way.
+  assert.match(html, /<span class="moved"><span aria-hidden="true">↓<\/span> 17 秒短い<\/span>（前の 7 日 1\.3 分）/);
   assert.doesNotMatch(html, /介入 1 回あたりのマージされた PR/);
 });
 
@@ -267,7 +273,7 @@ test("the weekly chart pools each week from Monday, and marks the week in progre
   const weekly = html.slice(0, html.indexOf('aria-labelledby="h-cat"'));
   assert.match(weekly, /class="mark" style="left:0%"/);
   assert.match(weekly, /class="mark" style="left:42\.86%"/);
-  assert.match(html, /<dt>先週（11\/23〜11\/29）<\/dt><dd>2\.8<\/dd>/);
+  assert.match(html, /<dt>介入 100 回あたりの PR、先週（11\/23〜11\/29）<\/dt><dd>2\.8<\/dd>/);
   assert.match(html, /<dt>その前の週（11\/16〜11\/22）<\/dt><dd>1\.7<\/dd>/);
   assert.match(html, /<dt>今週（途中、2 日分）<\/dt><dd>2<\/dd>/);
   assert.match(html, /<dt>先週の手動でないマージ<\/dt><dd>10%（2\/20 件）<\/dd>/);
@@ -474,8 +480,8 @@ test("the chart of categories shows shares by default and counts with ?view=coun
   });
   const share = renderPage(model);
   assert.match(share, /介入の内訳（日ごと、区分ごとの割合）/);
-  assert.match(share, /class="seg" style="height:75%;background:var\(--s1\)"/);
-  assert.match(share, /class="seg" style="height:25%;background:var\(--s3\)"/);
+  assert.match(share, /class="seg" style="height:75%;background:var\(--ink\)"/);
+  assert.match(share, /class="seg" style="height:25%;background:var\(--x2\)"/);
   // The day with 1 intervention is faded.
   assert.match(share, /<div class="col low" title="2026-11-29/);
   assert.match(
@@ -639,7 +645,8 @@ test("the page shows every chart and table, escapes names and loads nothing from
   for (const title of [
     "自動化の進み具合",
     "深夜（22 時〜翌 3 時）の介入の割合",
-    "待ち時間（中央値）",
+    "待ち時間の中央値",
+    "読み方",
     "介入の内訳（日ごと、区分ごとの割合）",
     "比率と自走度の推移",
     "仕事の種類ごとの介入と差し戻し",
@@ -784,4 +791,137 @@ test("kanten serve listens on loopback by default and stops on SIGTERM", async (
     child.kill("SIGTERM");
   });
   assert.equal(code, 0);
+});
+
+/** A finished week from the given Monday with the given interventions and agent turns. */
+function week(from: string, interventions: number, agentTurns: number, partial = false): WeekPoint {
+  const to = new Date(Date.parse(`${from}T00:00:00Z`) + 6 * 86_400_000).toISOString().slice(0, 10);
+  return {
+    from,
+    to,
+    partial,
+    days: 7,
+    interventions,
+    agentTurns,
+    autonomy: interventions === 0 ? null : agentTurns / interventions,
+    pr: null,
+  };
+}
+
+test("an initiative's effect compares the finished weeks on each side, up to the initiatives next to it", () => {
+  const weeks = [
+    week("2026-10-05", 10, 30),
+    week("2026-10-12", 10, 50),
+    // Initiative 1 falls on this Wednesday, so this week is on neither side.
+    week("2026-10-19", 10, 90),
+    week("2026-10-26", 10, 60),
+    week("2026-11-02", 0, 0),
+    week("2026-11-09", 10, 80),
+    // Initiative 2 is on this Monday: the week is after it.
+    week("2026-11-16", 20, 160),
+    week("2026-11-23", 10, 70, true),
+  ];
+  const ini = [
+    { date: "2026-10-21", name: "a", n: 1 },
+    { date: "2026-11-16", name: "b", n: 2 },
+  ];
+  const [a, b] = autonomyEffects(weeks, ini);
+  // Two weeks before, pooled: 80 turns over 20 interventions.
+  assert.deepEqual(a?.before, { from: "2026-10-05", to: "2026-10-18", weeks: 2, autonomy: 4 });
+  // After it up to initiative 2, leaving out the week with no interventions.
+  assert.deepEqual(a?.after, { from: "2026-10-26", to: "2026-11-15", weeks: 2, autonomy: 7 });
+  // The weeks after initiative 1 are the weeks before initiative 2; the week in progress is left out.
+  assert.deepEqual(b?.before, { from: "2026-10-26", to: "2026-11-15", weeks: 2, autonomy: 7 });
+  assert.deepEqual(b?.after, { from: "2026-11-16", to: "2026-11-22", weeks: 1, autonomy: 8 });
+  // Initiative 1 has a next one, so its side is closed; initiative 2 has a finished week after it.
+  assert.equal(a?.afterPending, false);
+  assert.equal(b?.afterPending, false);
+  // With only the weeks before it, the side after the last initiative is still to come.
+  const early = autonomyEffects(weeks.slice(0, 2), ini.slice(0, 1))[0];
+  assert.equal(early?.after, null);
+  assert.equal(early?.afterPending, true);
+  // A finished week after it with no interventions does not count as still to come.
+  const empty = autonomyEffects([...weeks.slice(0, 2), week("2026-10-26", 0, 0)], ini.slice(0, 1))[0];
+  assert.equal(empty?.after, null);
+  assert.equal(empty?.afterPending, false);
+});
+
+test("the lead sentence answers whether autonomy went up after the last initiative it can compare", () => {
+  const ini = (n: number, date: string) => ({ date, name: `施策 ${n} の名前`, n });
+  const span = (from: string, to: string, autonomy: number) => ({ from, to, weeks: 2, autonomy });
+  const effect = (
+    n: number,
+    date: string,
+    before: number | null,
+    after: number | null,
+    afterPending = false,
+  ): Model["effects"][number] => ({
+    initiative: ini(n, date),
+    before: before === null ? null : span("2026-11-02", "2026-11-15", before),
+    after: after === null ? null : span("2026-11-16", "2026-11-29", after),
+    afterPending,
+  });
+  const answer = (effects: Model["effects"], weeks: WeekPoint[] = [], initiativeCount = effects.length) =>
+    autonomyAnswer({ effects, weeks, initiativeCount } as unknown as Model);
+
+  const up = answer([effect(1, "2026-11-16", 4.84, 7.06), effect(2, "2026-12-01", 7.06, null, true)]);
+  assert.equal(up.main, "施策 1 のあと、自走度は 4.8 から 7.1 に上がった。");
+  assert.match(up.sub, /前の 2 週（11\/2〜11\/15）と、あとの 2 週（11\/16〜11\/29）を比べた。/);
+  assert.match(up.sub, /施策 2（12\/1）は、あとの週がまだ終わっていないので比べていない。/);
+
+  assert.equal(answer([effect(1, "2026-11-16", 5, 5.4)]).main, "施策 1 のあと、自走度はほぼ変わらない（5 から 5.4）。");
+  assert.equal(answer([effect(1, "2026-11-16", 6, 4)]).main, "施策 1 のあと、自走度は 6 から 4 に下がった。");
+  // A clear change that one decimal would hide shows two.
+  assert.equal(
+    answer([effect(1, "2026-11-16", 0.11, 0.14)]).main,
+    "施策 1 のあと、自走度は 0.11 から 0.14 に上がった。",
+  );
+
+  assert.equal(
+    answer([effect(1, "2026-12-01", 7, null, true)]).main,
+    "施策 1（12/1）は、あとの週がまだ終わっていないので自走度の前後をまだ比べられない。",
+  );
+  assert.equal(
+    answer([effect(1, "2026-11-16", null, 7)]).main,
+    "施策 1（11/16）は、前に介入のある終わった週が無いので自走度の前後を比べられない。",
+  );
+  const closed = answer([effect(1, "2026-11-16", 7, null), effect(2, "2026-11-18", null, null)]);
+  assert.equal(
+    closed.main,
+    "施策 2（11/18）は、前にもあとにも介入のある終わった週が無いので自走度の前後を比べられない。",
+  );
+  assert.equal(closed.sub, "施策 1（11/16）は、次の施策までに、介入のある終わった週が無いので比べていない。");
+  assert.equal(
+    answer([effect(1, "2026-11-16", 7, null)]).main,
+    "施策 1（11/16）は、あとに介入のある終わった週が無いので自走度の前後を比べられない。",
+  );
+  assert.equal(
+    answer([effect(1, "2026-11-16", 0, 0.00001)]).main,
+    "施策 1 のあと、自走度は 0 から 0.00001 に上がった。",
+  );
+  assert.equal(
+    answer([effect(1, "2026-12-01", null, null, true)]).main,
+    "施策 1（12/1）は、前に介入のある終わった週が無いので自走度の前後を比べられない。",
+  );
+  assert.equal(
+    answer([effect(1, "2026-11-16", 0.011, 0.014)]).main,
+    "施策 1 のあと、自走度は 0.011 から 0.014 に上がった。",
+  );
+
+  const weeks = [week("2026-11-16", 10, 70), week("2026-11-23", 10, 80), week("2026-11-30", 5, 5, true)];
+  const none = answer([], weeks);
+  assert.equal(none.main, "施策が登録されていない。直近の終わった週（11/23〜11/29）の自走度は 8。");
+  assert.match(none.sub, /initiatives/);
+  const outside = answer([], weeks, 2);
+  assert.equal(outside.main, "表示している週には施策が無い。直近の終わった週（11/23〜11/29）の自走度は 8。");
+  assert.match(outside.sub, /期間を長くすると/);
+  assert.equal(answer([]).main, "施策が登録されていない。終わった週のデータもまだ無い。");
+});
+
+test("a change is a change from a tenth of the earlier value on", () => {
+  assert.equal(isClearChange(5, 5.4), false);
+  assert.equal(isClearChange(5, 5.5), true);
+  assert.equal(isClearChange(5, 4.5), true);
+  assert.equal(isClearChange(0, 0), false);
+  assert.equal(isClearChange(0, 1), true);
 });
