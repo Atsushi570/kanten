@@ -17,7 +17,7 @@ import {
   parseRange,
   parseView,
 } from "../src/web/model.ts";
-import { esc, fmtDuration, hoursLabel, niceScale, renderPage, shortPath } from "../src/web/page.ts";
+import { esc, fmtDuration, hoursLabel, niceScale, renderPage } from "../src/web/page.ts";
 import { createWebServer } from "../src/web/server.ts";
 
 function metrics(over: Partial<Metrics> = {}): Metrics {
@@ -114,7 +114,7 @@ test("the web settings default to loopback and initiatives are checked", () => {
   assert.throws(() => parseConfig({ initiatives: [{ date: "2026-11-01", name: "" }] }, {}), /name/);
 });
 
-test("the headline compares the last 7 days with the 7 days before", () => {
+test("the wait times compare the last 7 days with the 7 days before", () => {
   const model = buildModel({
     load: loaded(
       day("2026-11-17", 20, 10, 60_000),
@@ -129,13 +129,12 @@ test("the headline compares the last 7 days with the 7 days before", () => {
   });
   const h = model.headline;
   assert.deepEqual(h.week, { from: "2026-11-24", to: "2026-11-30" });
-  assert.deepEqual(h.interventionsPerDay, { current: 2, previous: 4 });
   // Medians weighted by their counts: (7*30s + 7*90s) / 14 and (20*60s + 8*120s) / 28.
   assert.deepEqual(h.waitMedianMs, { current: 60_000, previous: Math.round((20 * 60_000 + 8 * 120_000) / 28) });
-  // The made-up days have requests and acks only; acks are extraneous.
-  assert.deepEqual(h.extraneousShare, { current: 0.5, previous: 16 / 28 });
-  assert.equal(h.outcomesPerIntervention, null);
   assert.equal(model.outcomes, null);
+  const html = renderPage(model);
+  assert.match(html, /待ち時間（中央値）<\/div><div class="tile-value">1 分/);
+  assert.doesNotMatch(html, /介入 1 回あたりのマージされた PR/);
 });
 
 /** A made-up day with every category, some agent turns and interventions at the given hours. */
@@ -153,7 +152,7 @@ function kpiDay(
   return d;
 }
 
-test("the four numbers on top are pooled over each week and compared with the week before", () => {
+test("the 7-day ratios pool the numerators and the interventions of the 7 days", () => {
   const model = buildModel({
     load: loaded(
       // The week before: 2026-11-17 .. 2026-11-23.
@@ -168,22 +167,21 @@ test("the four numbers on top are pooled over each week and compared with the we
     initiatives: [],
     kpi: KPI,
   });
-  const h = model.headline;
+  const avg = (date: string) => model.trend.find((p) => p.date === date)?.avg;
   // Extraneous: operation, ack, pushback and status. Unclassified ones are in the total only.
-  assert.deepEqual(h.extraneousShare, { current: 4 / 20, previous: 6 / 14 });
-  // Agent turns over interventions, summed over the week.
-  assert.deepEqual(h.autonomy, { current: 76 / 20, previous: 34 / 14 });
-  // Interventions of the week over 7, also counting the days without a file.
-  assert.deepEqual(h.interventionsPerDay, { current: 20 / 7, previous: 14 / 7 });
-  // 22, 23, 0, 1 and 2 o'clock are late night; 3 o'clock is not.
-  assert.deepEqual(h.lateNightShare, { current: 3 / 20, previous: 4 / 14 });
-
-  const html = renderPage(model);
-  assert.match(html, /余計な介入の割合<\/div><div class="tile-value">20%/);
-  assert.match(html, /自走度（介入 1 回あたりのターン）<\/div><div class="tile-value">3\.8/);
-  assert.match(html, /深夜（22 時〜翌 3 時）の介入の割合<\/div><div class="tile-value">15%/);
-  // Less extraneous is better, so a fall is shown as good.
-  assert.match(html, /余計な介入の割合.*?class="delta good"><span aria-hidden="true">↓<\/span> −23 pt/);
+  // 22, 23, 0, 1 and 2 o'clock are late night; 3 o'clock is not. Days without a file count as 0 interventions.
+  assert.deepEqual(avg("2026-11-30"), {
+    interventionsPerDay: 20 / 7,
+    extraneousShare: 4 / 20,
+    autonomy: 76 / 20,
+    lateNightShare: 3 / 20,
+  });
+  assert.deepEqual(avg("2026-11-23"), {
+    interventionsPerDay: 14 / 7,
+    extraneousShare: 6 / 14,
+    autonomy: 34 / 14,
+    lateNightShare: 4 / 14,
+  });
 
   const early = buildModel({
     load: loaded(kpiDay("2026-11-30", { request: 2 }, 0, { 4: 1, 5: 1 })),
@@ -193,22 +191,137 @@ test("the four numbers on top are pooled over each week and compared with the we
     kpi: { lateNightHours: { from: 0, to: 5 }, lowDayInterventions: 5 },
   });
   // A window that does not wrap: 0 to 5 o'clock takes 4 o'clock but not 5.
-  assert.equal(early.headline.lateNightShare.current, 0.5);
+  assert.equal(early.trend.at(-1)?.avg.lateNightShare, 0.5);
+});
 
-  // The same share in both weeks is no change, not a fall of "−0 pt".
-  const same = renderPage(
+/** A made-up day with interventions, agent turns and, unless `prs` is null, GitHub outcomes. */
+function prDay(date: string, n: number, turns: number, prs: [merged: number, manual: number] | null): DailyFile {
+  const d = day(date, n, n, null, prs ? { outcomes: { github: { mergedPrs: prs[0], manualMerges: prs[1] } } } : {});
+  d.totals.agentTurns = { count: turns, durationMs: 0 };
+  return d;
+}
+
+test("the weekly chart pools each week from Monday, and marks the week in progress", () => {
+  const model = buildModel({
+    load: loaded(
+      // The weeks of the request: 787 interventions with 13 PRs, then 707 with 20.
+      prDay("2026-11-16", 400, 4000, [6, 6]),
+      prDay("2026-11-22", 387, 3740, [7, 7]),
+      prDay("2026-11-23", 707, 7070, [20, 18]),
+      // This week, in progress: a day without GitHub data is left out of the PR ratio only.
+      prDay("2026-11-30", 50, 100, [1, 1]),
+      prDay("2026-12-01", 30, 30, null),
+    ),
+    today: "2026-12-01",
+    range: 14,
+    kpi: KPI,
+    initiatives: [
+      { date: "2026-11-01", name: "before the first week" },
+      { date: "2026-11-16", name: "before the range" },
+      { date: "2026-11-25", name: "a Wednesday" },
+    ],
+  });
+  const w = model.weeks;
+  // At least 12 weeks are wanted, but the weeks before the first file are left out.
+  assert.deepEqual(
+    w.map((x) => [x.from, x.to, x.partial, x.days]),
+    [
+      ["2026-11-16", "2026-11-22", false, 2],
+      ["2026-11-23", "2026-11-29", false, 1],
+      ["2026-11-30", "2026-12-06", true, 2],
+    ],
+  );
+  assert.equal(w[0]?.interventions, 787);
+  assert.equal(w[0]?.pr?.merged, 13);
+  assert.equal(w[0]?.pr?.per100?.toFixed(2), "1.65");
+  assert.equal(w[1]?.pr?.per100?.toFixed(2), "2.83");
+  assert.equal(w[0]?.autonomy?.toFixed(3), (7740 / 787).toFixed(3));
+  // All merges by hand: no merge was left to automation. 2 of 20 were not by hand.
+  assert.equal(w[0]?.pr?.autoShare, 0);
+  assert.equal(w[1]?.pr?.autoShare, 0.1);
+  // 2026-12-01 has no GitHub data: 1 PR over the 50 interventions of 2026-11-30, but autonomy over all 80.
+  assert.deepEqual(w[2]?.pr && { days: w[2].pr.days, interventions: w[2].pr.interventions, per100: w[2].pr.per100 }, {
+    days: 1,
+    interventions: 50,
+    per100: 2,
+  });
+  assert.equal(w[2]?.autonomy, 130 / 80);
+
+  const html = renderPage(model);
+  assert.match(html, /自動化の進み具合/);
+  // The weekly chart reaches back before the range of 14 days, and so do its initiatives.
+  assert.deepEqual(
+    model.weekInitiatives.map((i) => i.name),
+    ["before the range", "a Wednesday"],
+  );
+  assert.deepEqual(
+    model.initiatives.map((i) => i.name),
+    ["a Wednesday"],
+  );
+  // One initiative keeps its number on every chart.
+  assert.deepEqual(
+    model.initiatives.map((i) => i.n),
+    [2],
+  );
+  // An initiative's line is at the start of its day: the second of three weeks, two days in.
+  const weekly = html.slice(0, html.indexOf('aria-labelledby="h-cat"'));
+  assert.match(weekly, /class="mark" style="left:0%"/);
+  assert.match(weekly, /class="mark" style="left:42\.86%"/);
+  assert.match(html, /<dt>先週（11\/23〜11\/29）<\/dt><dd>2\.8<\/dd>/);
+  assert.match(html, /<dt>その前の週（11\/16〜11\/22）<\/dt><dd>1\.7<\/dd>/);
+  assert.match(html, /<dt>今週（途中、2 日分）<\/dt><dd>2<\/dd>/);
+  assert.match(html, /<dt>先週の手動でないマージ<\/dt><dd>10%（2\/20 件）<\/dd>/);
+  assert.match(html, /class="pt open"/);
+  assert.match(html, /class="dash"/);
+  assert.match(html, /資料作りや調査のように PR にならない仕事は入らない/);
+  assert.match(html, /<th scope="row">2026-11-30（途中）<\/th><td class="n">2<\/td><td class="n">80<\/td>/);
+});
+
+test("a week without GitHub data has no PR value, and a week without PRs has no share of merges", () => {
+  const model = buildModel({
+    load: loaded(
+      prDay("2026-11-09", 10, 10, [2, 2]),
+      // No daily file at all in the week of 2026-11-16: a gap, not a zero.
+      prDay("2026-11-23", 10, 10, null),
+      prDay("2026-11-30", 10, 10, [0, 0]),
+    ),
+    today: "2026-12-06",
+    range: 28,
+    kpi: KPI,
+    initiatives: [],
+  });
+  const w = model.weeks;
+  assert.deepEqual(
+    w.map((x) => x.from),
+    ["2026-11-09", "2026-11-16", "2026-11-23", "2026-11-30"],
+  );
+  assert.equal(w[1]?.days, 0);
+  assert.equal(w[1]?.autonomy, null);
+  assert.equal(w[1]?.pr, null);
+  assert.equal(w[2]?.pr, null);
+  assert.equal(w[3]?.pr?.per100, 0);
+  assert.equal(w[3]?.pr?.autoShare, null);
+  // 2026-12-06 is the Sunday: the week has today in it, so it is still in progress.
+  assert.equal(w[3]?.partial, true);
+  const html = renderPage(model);
+  // The line breaks at the weeks without a value: two separate pieces.
+  assert.match(html, /<path d="M0\.5 [\d.]+"/);
+  assert.match(
+    html,
+    /<th scope="row">2026-11-23<\/th><td class="n">1<\/td><td class="n">10<\/td><td class="n">—<\/td>/,
+  );
+
+  const noGithub = renderPage(
     buildModel({
-      load: loaded(
-        kpiDay("2026-11-20", { request: 1, ack: 1 }, 2, {}),
-        kpiDay("2026-11-30", { request: 2, ack: 2 }, 4, {}),
-      ),
+      load: loaded(prDay("2026-11-30", 10, 10, null)),
       today: "2026-11-30",
       range: 14,
-      initiatives: [],
       kpi: KPI,
+      initiatives: [],
     }),
   );
-  assert.match(same, /余計な介入の割合.*?class="delta flat">±0 pt/);
+  assert.match(noGithub, /GitHub の成果がまだ記録されていない/);
+  assert.match(noGithub, /自走度（介入 1 回あたりのエージェントのターン）/);
 });
 
 test("the trend has each day's values and the 7-day moving average, and marks days with few interventions", () => {
@@ -277,7 +390,9 @@ test("the trend has each day's values and the 7-day moving average, and marks da
     lateNightShare: null,
   });
 
-  const html = renderPage(model);
+  const page = renderPage(model);
+  // The section of the trend only: the weekly chart above it has points of its own.
+  const html = page.slice(page.indexOf('aria-labelledby="h-trend"'), page.indexOf('aria-labelledby="h-more"'));
   // One point per series on each day with interventions; the low day's points are faded.
   assert.equal((html.match(/class="pt"/g) ?? []).length, 2 * 3);
   assert.equal((html.match(/class="pt low"/g) ?? []).length, 3);
@@ -338,8 +453,8 @@ test("a week without any daily file has no value rather than zero", () => {
     kpi: KPI,
     initiatives: [],
   });
-  assert.equal(model.headline.interventionsPerDay.current, 1);
-  assert.equal(model.headline.interventionsPerDay.previous, null);
+  assert.equal(model.trend.at(-1)?.avg.interventionsPerDay, 1);
+  assert.equal(model.trend.at(-8)?.avg.interventionsPerDay, null);
   assert.equal(model.headline.waitMedianMs.current, null);
 });
 
@@ -384,9 +499,8 @@ test("outcomes appear only when the daily data has them", () => {
   assert.equal(withGithub.outcomes?.unit, "mergedPrs");
   assert.equal(withGithub.outcomes?.mergedPrs, 2);
   assert.equal(withGithub.outcomes?.itemsCompleted, null);
-  assert.equal(withGithub.headline.outcomesPerIntervention?.current, 0.1);
   const html = renderPage(withGithub);
-  assert.match(html, /介入 1 回あたりのマージされた PR/);
+  assert.match(html, /介入 100 回あたりのマージされた PR/);
   assert.match(html, /成果（期間の合計）/);
   assert.doesNotMatch(html, /完了した項目</);
 
@@ -409,8 +523,10 @@ test("outcomes appear only when the daily data has them", () => {
       initiatives: [],
     }),
   );
-  assert.doesNotMatch(none, /成果/);
-  assert.doesNotMatch(none, /マージされた PR/);
+  // The weekly chart says how to start counting PRs; the totals and the tokens per PR are not shown.
+  assert.match(none, /GitHub の成果がまだ記録されていない/);
+  assert.doesNotMatch(none, /成果（期間の合計）/);
+  assert.doesNotMatch(none, /PR 1 件あたり/);
 });
 
 test("the cost says when some responses had no price", () => {
@@ -422,7 +538,6 @@ test("the cost says when some responses had no price", () => {
   const html = renderPage(model);
   assert.match(html, /\$0\.02 以上/);
   assert.match(html, /価格表に無いモデルの応答が 3 件/);
-  assert.match(html, /価格表に無いモデルの応答 3 件を含まない">\$0\.02 以上/);
   assert.doesNotMatch(
     renderPage(
       buildModel({
@@ -458,7 +573,7 @@ test("days after today are ignored, also when deciding what an outcome is", () =
 test("the page shows every chart and table, escapes names and loads nothing from elsewhere", () => {
   const evil = "/home/demo/<script>alert(1)</script>";
   const d = day("2026-11-30", 5, 2, 120_000);
-  d.projects = { [evil]: d.totals };
+  d.totals.byCategory[evil] = 1;
   d.totals.byCategory.pushback = 1;
   d.totals.byCategory.mystery = 1;
   const html = renderPage(
@@ -469,19 +584,15 @@ test("the page shows every chart and table, escapes names and loads nothing from
       kpi: KPI,
       initiatives: [{ date: "2026-11-30", name: "Allow <b>bold</b> ops" }],
     }),
-    { home: "/home/demo" },
   );
   for (const title of [
-    "余計な介入の割合",
-    "自走度（介入 1 回あたりのターン）",
-    "1 日の介入数（7 日の移動平均）",
+    "自動化の進み具合",
     "深夜（22 時〜翌 3 時）の介入の割合",
     "待ち時間（中央値）",
     "介入の内訳（日ごと、区分ごとの割合）",
     "比率と自走度の推移",
     "仕事の種類ごとの介入と差し戻し",
     "曜日 × 時刻の介入",
-    "待ち時間の長いプロジェクト・ワークスペース",
     "トークンの推移（日ごと）",
   ]) {
     assert.ok(html.includes(title), title);
@@ -533,9 +644,10 @@ test("small helpers", () => {
   assert.equal(parseRange("all"), "all");
   assert.equal(parseRange("7"), 28);
   assert.equal(parseRange(null), 28);
-  // The range, the 6 days before it for the moving averages, and at least the two weeks of the headline.
-  // The month before is needed for the tokens of the month; a longer range reaches further back.
-  assert.equal(firstDateNeeded("2026-11-30", 14), "2026-10-01");
+  // The range, the 6 days before it for the moving averages, the two weeks of the wait times, the 12 weeks of
+  // the weekly chart and the month before for the tokens of the month; a longer range reaches further back.
+  assert.equal(firstDateNeeded("2026-11-30", 14), "2026-09-14");
+  assert.equal(firstDateNeeded("2026-12-02", 14), "2026-09-14");
   assert.equal(firstDateNeeded("2026-11-30", 90), "2026-08-27");
   assert.equal(firstDateNeeded("2026-11-30", "all"), null);
   assert.equal(parseView("count"), "count");
@@ -548,8 +660,6 @@ test("small helpers", () => {
   assert.equal(fmtDuration(45_000), "45 秒");
   assert.equal(fmtDuration(4.25 * 60_000), "4.3 分");
   assert.equal(fmtDuration(90 * 60_000), "1.5 時間");
-  assert.equal(shortPath("/home/demo/work", "/home/demo"), "~/work");
-  assert.equal(shortPath("/home/demolition", "/home/demo"), "/home/demolition");
   assert.equal(esc(`a&"'<>`), "a&#38;&#34;&#39;&#60;&#62;");
 });
 
@@ -564,7 +674,6 @@ test("the server answers the page, a health check, and nothing else", async () =
     kpi: KPI,
     initiatives: [],
     now: () => Date.parse("2026-11-30T12:00:00Z"),
-    home: "/home/demo",
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;

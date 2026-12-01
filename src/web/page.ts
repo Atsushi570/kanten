@@ -1,4 +1,3 @@
-import type { Initiative } from "../config.ts";
 import type { SessionSource } from "../events.ts";
 import { localDateHour } from "../time.ts";
 import {
@@ -6,12 +5,16 @@ import {
   type Delta,
   type Model,
   type MonthTokens,
+  mondayOf,
+  type NumberedInitiative,
   RANGE_CHOICES,
   type RangeChoice,
   type TrendPoint,
   type ViewChoice,
+  type WeekPoint,
   WINDOW_DAYS,
   type WindowStats,
+  weekdayMon0,
 } from "./model.ts";
 
 /** Japanese names of the categories and work types the bundled classifier returns. Others show as they are. */
@@ -35,11 +38,8 @@ const WORK_TYPE_LABEL: Record<string, string> = {
 const WEEKDAYS = ["月", "火", "水", "木", "金", "土", "日"];
 /** Categorical slots, in the fixed order of the palette. Extra categories take the slots after the known five. */
 const SLOTS = 8;
-const PROJECT_ROWS = 25;
 
 export interface PageOptions {
-  /** Shown as `~` in project paths. */
-  home?: string;
   /** How the chart of interventions by category shows a day. Shares by default. */
   view?: ViewChoice;
 }
@@ -51,13 +51,12 @@ export function renderPage(model: Model, opts: PageOptions = {}): string {
       ? emptyState()
       : [
           problems(model.problems),
-          tiles(model),
+          weekly(model),
           categoryChart(model, view),
           trendChart(model),
-          secondaryTiles(model),
+          waitTiles(model),
           workTypes(model),
           heatmap(model),
-          projects(model, opts.home),
           planUsage(model),
           outcomes(model),
         ].join("\n");
@@ -156,70 +155,161 @@ function viewNav(days: RangeChoice, current: ViewChoice): string {
     .join("")}</nav>`;
 }
 
-// ---- headline ----
+// ---- autonomy week by week ----
 
-function tiles(model: Model): string {
-  const h = model.headline;
-  const items = [
-    tile("余計な介入の割合", h.extraneousShare, fmtPct, fmtPtDelta, "down"),
-    tile(
-      "自走度（介入 1 回あたりのターン）",
-      h.autonomy,
-      (v) => fmtNum(v, 1),
-      (d) => signed(d, 1),
-      "up",
-    ),
-    tile(
-      `1 日の介入数（${WINDOW_DAYS} 日の移動平均）`,
-      h.interventionsPerDay,
-      (v) => fmtNum(v, 1),
-      (d) => signed(d, 1),
-      "down",
-    ),
-    tile(`深夜（${hoursLabel(model.kpi.lateNightHours)}）の介入の割合`, h.lateNightShare, fmtPct, fmtPtDelta, "down"),
-  ];
+function weekly(model: Model): string {
+  const weeks = model.weeks;
+  if (weeks.length === 0) return "";
+  const hasPrs = weeks.some((w) => w.pr !== null);
+  const per100 = (w: WeekPoint) => w.pr?.per100 ?? null;
+  const fmtPer100 = (v: number | null) => (v === null ? "—" : fmtNum(v, 1));
+  const fmtAuto = (v: number | null) => (v === null ? "—" : fmtNum(v, 1));
+  const fmtShare = (v: number | null | undefined) => (v === null || v === undefined ? "—" : fmtPct(v));
+  const span = (w: WeekPoint) => `${shortDate(w.from)}〜${shortDate(w.to)}`;
+  const weekLabel = (w: WeekPoint) => `${span(w)}の週${w.partial ? `（途中、${w.days} 日分）` : ""}`;
+
+  const done = weeks.filter((w) => !w.partial);
+  const last = done.at(-1);
+  const before = done.at(-2);
+  const now = weeks.at(-1)?.partial ? weeks.at(-1) : undefined;
+  const facts: [string, string][] = [];
+  if (hasPrs) {
+    if (last) facts.push([`先週（${span(last)}）`, fmtPer100(per100(last))]);
+    if (before) facts.push([`その前の週（${span(before)}）`, fmtPer100(per100(before))]);
+    if (now) facts.push([`今週（途中、${now.days} 日分）`, fmtPer100(per100(now))]);
+    if (last?.pr)
+      facts.push([
+        "先週の手動でないマージ",
+        `${fmtShare(last.pr.autoShare)}（${last.pr.merged - last.pr.manual}/${last.pr.merged} 件）`,
+      ]);
+  }
+
+  const prChart = hasPrs
+    ? `<h3 class="flush">介入 100 回あたりのマージされた PR</h3>
+<dl class="facts">${facts.map(([k, v]) => `<div><dt>${esc(k)}</dt><dd>${esc(v)}</dd></div>`).join("")}</dl>
+${weekPlot(weeks, per100, "var(--s1)", niceScale(Math.max(0, ...weeks.map((w) => per100(w) ?? 0))), model.weekInitiatives, (w, v) => `${weekLabel(w)} 介入 100 回あたりの PR ${fmtPer100(v)}（PR ${w.pr?.merged ?? 0} 件、介入 ${w.pr?.interventions ?? 0} 回）`, "")}`
+    : `<h3 class="flush">介入 100 回あたりのマージされた PR</h3>
+<p class="note">GitHub の成果がまだ記録されていない。設定で <code>github.enabled</code> を有効にして <code>kanten collect</code> を実行すると、マージされた PR を数える。</p>`;
+
+  const table = dataTable(
+    [
+      "週（月曜から）",
+      "データのある日",
+      "介入",
+      "マージされた PR",
+      "手動でないマージ",
+      "介入 100 回あたりの PR",
+      "手動でないマージの割合",
+      "自走度",
+    ],
+    weeks.map((w) => [
+      `${w.from}${w.partial ? "（途中）" : ""}`,
+      String(w.days),
+      String(w.interventions),
+      w.pr ? String(w.pr.merged) : "—",
+      w.pr ? String(w.pr.merged - w.pr.manual) : "—",
+      fmtPer100(per100(w)),
+      fmtShare(w.pr?.autoShare),
+      fmtAuto(w.autonomy),
+    ]),
+  );
+  const first = weeks[0] as WeekPoint;
   return sec(
-    "h-week",
-    `直近 ${WINDOW_DAYS} 日と前の ${WINDOW_DAYS} 日`,
-    `<div class="tiles">${items.join("")}</div>
-<p class="note">余計な介入は、新規依頼・判断以外の区分（操作・OK だけの返事・差し戻し・状況確認）の介入である。</p>`,
-    { aside: weekSpan(model), cls: "lead" },
+    "h-weekly-trend",
+    "自動化の進み具合",
+    `${prChart}
+<h3>自走度（介入 1 回あたりのエージェントのターン）</h3>
+${weekPlot(
+  weeks,
+  (w) => w.autonomy,
+  "var(--s1)",
+  niceScale(Math.max(0, ...weeks.map((w) => w.autonomy ?? 0))),
+  model.weekInitiatives,
+  (w, v) => `${weekLabel(w)} 自走度 ${fmtAuto(v)}（介入 ${w.interventions} 回）`,
+  " short",
+)}
+<p class="note">週は月曜から日曜までで、点はその週の介入をまとめた値である（移動平均ではない）。白抜きの点と破線は、まだ終わっていない今週の値である。</p>
+${
+  hasPrs
+    ? `<p class="note">PR は GitHub でマージされた自分の PR だけを数える。資料作りや調査のように PR にならない仕事は入らない。GitHub の成果が記録されていない日は、分母の介入にも入れない。成果が 1 日も記録されていない週は「—」にして線を切る。PR が 0 件の週は 0 とし、手動でないマージ（自動マージやマージキューによるもの）の割合は「—」にする。</p>`
+    : ""
+}
+${initiativeList(model.weekInitiatives)}
+${table}`,
+    {
+      aside: `<p class="span">週ごと（月曜から）</p><p class="span">${esc(first.from)} 〜 ${esc(model.today)}</p>`,
+      cls: "lead",
+    },
   );
 }
 
-/** The days of the last window, under the heading of the sections that compare it with the window before. */
-function weekSpan(model: Model): string {
-  const w = model.headline.week;
-  return `<p class="span">${esc(w.from)} 〜 ${esc(w.to)}</p>`;
+/**
+ * Weekly values as a line with a point per week. The week still in progress gets a hollow point and a dashed
+ * line into it, since its value will still move.
+ */
+function weekPlot(
+  weeks: WeekPoint[],
+  value: (w: WeekPoint) => number | null,
+  color: string,
+  scale: { max: number; ticks: number[] },
+  initiatives: NumberedInitiative[],
+  tip: (w: WeekPoint, v: number) => string,
+  cls: string,
+): string {
+  const n = weeks.length;
+  const y = (v: number) => round2(100 - (Math.min(v, scale.max) / scale.max) * 100);
+  let solid = "";
+  let dashed = "";
+  let prev: { i: number; v: number } | null = null;
+  weeks.forEach((w, i) => {
+    const v = value(w);
+    if (v === null) {
+      prev = null;
+      return;
+    }
+    if (w.partial && prev !== null) dashed += `M${prev.i + 0.5} ${y(prev.v)}L${i + 0.5} ${y(v)}`;
+    else if (!w.partial) solid += `${prev === null ? "M" : "L"}${i + 0.5} ${y(v)}`;
+    prev = { i, v };
+  });
+  const paths = `${solid ? `<path d="${solid}" style="stroke:${color}"/>` : ""}${dashed ? `<path class="dash" d="${dashed}" style="stroke:${color}"/>` : ""}`;
+  const points = weeks
+    .map((w, i) => {
+      const v = value(w);
+      if (v === null) return "";
+      return `<span class="pt${w.partial ? " open" : ""}" style="left:${pct((i + 0.5) / n)};bottom:${pct(1 - y(v) / 100)};${w.partial ? `border-color:${color}` : `background:${color}`}" title="${esc(tip(w, v))}"></span>`;
+    })
+    .join("");
+  const inner = `<svg class="lines" viewBox="0 0 ${n} 100" preserveAspectRatio="none" aria-hidden="true">${paths}</svg><div class="pts">${points}</div>`;
+  return plotFrame(
+    weeks.map((w) => w.from),
+    scale,
+    inner,
+    initiatives,
+    (v) => fmtNum(v, scale.max < 5 ? 1 : 0),
+    cls,
+    // An initiative is drawn at the start of its day within its week, as on the daily charts.
+    (date) => {
+      const i = weeks.findIndex((w) => w.from === mondayOf(date));
+      return i === -1 ? null : i + weekdayMon0(date) / 7;
+    },
+  );
 }
 
-/** The numbers that were on top before the ratios: still compared week on week, lower on the page. */
-function secondaryTiles(model: Model): string {
+/** The wait times, compared week on week. */
+function waitTiles(model: Model): string {
   const h = model.headline;
-  const items = [
-    tile(
+  return sec(
+    "h-more",
+    "待ち時間",
+    `<div class="tiles">${tile(
       "待ち時間（中央値）",
       h.waitMedianMs,
       fmtDuration,
       (d) => signedWith(d, fmtDuration(Math.abs(d)), fmtDuration(0)),
       "down",
-    ),
-    h.outcomesPerIntervention
-      ? tile(
-          model.outcomes?.unit === "mergedPrs" ? "介入 1 回あたりのマージされた PR" : "介入 1 回あたりの完了した項目",
-          h.outcomesPerIntervention,
-          (v) => fmtNum(v, 2),
-          (d) => signed(d, 2),
-          "up",
-        )
-      : "",
-  ];
-  return sec(
-    "h-more",
-    h.outcomesPerIntervention ? "待ち時間と成果" : "待ち時間",
-    `<div class="tiles">${items.join("")}</div>`,
+    )}</div>`,
     {
-      aside: `<p class="span">直近 ${WINDOW_DAYS} 日と前の ${WINDOW_DAYS} 日</p>${weekSpan(model)}`,
+      aside: `<p class="span">直近 ${WINDOW_DAYS} 日と前の ${WINDOW_DAYS} 日</p><p class="span">${esc(h.week.from)} 〜 ${esc(h.week.to)}</p>`,
     },
   );
 }
@@ -227,10 +317,6 @@ function secondaryTiles(model: Model): string {
 /** `22 時〜翌 3 時` for a window that wraps past midnight, `0 時〜6 時` for one that does not. */
 export function hoursLabel(w: { from: number; to: number }): string {
   return `${w.from} 時〜${w.from > w.to ? "翌 " : ""}${w.to} 時`;
-}
-
-function fmtPtDelta(d: number): string {
-  return `${signed(d * 100, 0)} pt`;
 }
 
 function tile(
@@ -320,24 +406,30 @@ function plotFrame(
   dates: string[],
   scale: { max: number; ticks: number[] },
   inner: string,
-  initiatives: Initiative[],
+  initiatives: NumberedInitiative[],
   fmtTick: (v: number) => string,
+  cls = "",
+  /** Where an initiative's line goes, in columns from the left. By default the start of its date's column. */
+  columnOf: (date: string) => number | null = (date) => {
+    const i = dates.indexOf(date);
+    return i === -1 ? null : i;
+  },
 ): string {
   const n = dates.length;
   const ticks = scale.ticks
     .map((t) => `<div class="tick" style="bottom:${pct(t / scale.max)}"><span>${esc(fmtTick(t))}</span></div>`)
     .join("");
   const marks = initiatives
-    .map((ini, i) => {
-      const idx = dates.indexOf(ini.date);
-      if (idx === -1) return "";
-      return `<div class="mark" style="left:${pct(idx / n)}" title="${esc(`${ini.date} ${ini.name}`)}"><span>${i + 1}</span></div>`;
+    .map((ini) => {
+      const at = columnOf(ini.date);
+      if (at === null) return "";
+      return `<div class="mark" style="left:${pct(at / n)}" title="${esc(`${ini.date} ${ini.name}`)}"><span>${ini.n}</span></div>`;
     })
     .join("");
   const every = Math.max(1, Math.ceil(n / 6));
   const labels = dates.map((d, i) => `<span>${(n - 1 - i) % every === 0 ? esc(shortDate(d)) : ""}</span>`).join("");
   return `<div class="plot-wrap">
-<div class="plot">${ticks}${inner}${marks}</div>
+<div class="plot${cls}">${ticks}${inner}${marks}</div>
 <div class="xaxis" style="--n:${n}" aria-hidden="true">${labels}</div>
 </div>`;
 }
@@ -416,7 +508,7 @@ function linePlot(
   trend: TrendPoint[],
   series: Series[],
   scale: { max: number; ticks: number[] },
-  initiatives: Initiative[],
+  initiatives: NumberedInitiative[],
   fmtTick: (v: number) => string,
   fmtValue: (v: number | null) => string,
 ): string {
@@ -464,10 +556,10 @@ function round2(v: number): number {
   return Math.round(v * 100) / 100;
 }
 
-function initiativeList(initiatives: Initiative[]): string {
+function initiativeList(initiatives: NumberedInitiative[]): string {
   if (initiatives.length === 0) return "";
   return `<ol class="initiatives" aria-label="施策">${initiatives
-    .map((i, k) => `<li><span class="num">${k + 1}</span>${esc(i.date)} ${esc(i.name)}</li>`)
+    .map((i) => `<li><span class="num">${i.n}</span>${esc(i.date)} ${esc(i.name)}</li>`)
     .join("")}</ol>`;
 }
 
@@ -529,29 +621,6 @@ ${rows}
 </div>
 <div class="heat-legend" aria-hidden="true"><span>0</span>${[1, 2, 3, 4, 5].map((l) => `<span class="cell l${l}"></span>`).join("")}<span>${max}</span></div>
 ${table}`,
-  );
-}
-
-// ---- projects ----
-
-function projects(model: Model, home: string | undefined): string {
-  const rows = model.projects;
-  if (rows.length === 0) return "";
-  const shown = rows.slice(0, PROJECT_ROWS);
-  const body = shown
-    .map(
-      (p) =>
-        `<tr><th scope="row" class="path" title="${esc(p.project)}">${pathCell(shortPath(p.project, home))}</th><td class="n">${p.interventions}</td><td class="n">${p.waitMedianMs === null ? "—" : esc(fmtDuration(p.waitMedianMs))}</td><td class="n">${p.waitP90Ms === null ? "—" : esc(fmtDuration(p.waitP90Ms))}</td><td class="n">${p.away}</td><td class="n">${esc(fmtTokens(p.tokens))}</td>${model.cost ? `<td class="n"${p.unpricedResponses > 0 ? ` title="${esc(`価格表に無いモデルの応答 ${p.unpricedResponses} 件を含まない`)}"` : ""}>${esc(fmtUsd(p.costUsd))}${p.unpricedResponses > 0 ? " 以上" : ""}</td>` : ""}</tr>`,
-    )
-    .join("");
-  return sec(
-    "h-proj",
-    "待ち時間の長いプロジェクト・ワークスペース",
-    `<div class="table-wrap"><table>
-<thead><tr><th scope="col">作業ディレクトリ</th><th scope="col" class="n">介入</th><th scope="col" class="n">待ち時間の中央値</th><th scope="col" class="n">90%</th><th scope="col" class="n">離席</th><th scope="col" class="n">トークン</th>${model.cost ? `<th scope="col" class="n">費用</th>` : ""}</tr></thead>
-<tbody>${body}</tbody>
-</table></div>
-${rows.length > shown.length ? `<p class="note">ほか ${rows.length - shown.length} 件</p>` : ""}`,
   );
 }
 
@@ -827,10 +896,6 @@ function fmtNum(v: number, digits: number): string {
   return v.toFixed(digits).replace(/\.0+$/, "");
 }
 
-function signed(v: number, digits: number): string {
-  return signedWith(v, Math.abs(v).toFixed(digits), (0).toFixed(digits));
-}
-
 /** `±` when the shown size reads as zero, so that a rounded-away change does not look like a rise or a fall. */
 function signedWith(v: number, size: string, zero: string): string {
   return `${size === zero ? "±" : v < 0 ? "−" : "+"}${size}`;
@@ -852,18 +917,6 @@ function shortDate(date: string): string {
 
 function weekday(date: string): string {
   return WEEKDAYS[(new Date(`${date}T00:00:00Z`).getUTCDay() + 6) % 7] as string;
-}
-
-/** The last segment (the workspace name, for Orca) first, and the directory it is in below it. */
-function pathCell(p: string): string {
-  const i = p.lastIndexOf("/");
-  if (i <= 0) return `<span class="leaf">${esc(p)}</span>`;
-  return `<span class="leaf">${esc(p.slice(i + 1))}</span><span class="dir">${esc(p.slice(0, i + 1))}</span>`;
-}
-
-export function shortPath(p: string, home: string | undefined): string {
-  if (home && home !== "/" && (p === home || p.startsWith(`${home}/`))) return `~${p.slice(home.length)}`;
-  return p;
 }
 
 export function esc(s: string): string {
@@ -893,6 +946,7 @@ h2{font-size:1rem;line-height:1.5;margin:0;font-weight:700}
 h3{font-size:.9rem;margin:1.25rem 0 .5rem;font-weight:700}
 .sub,.meta,.note,footer{color:var(--text-2);font-size:.85rem;margin:0}
 .note,footer p{max-width:46em}
+.note + .note{margin-top:.5rem}
 .top{display:flex;flex-wrap:wrap;gap:.75rem;justify-content:space-between;align-items:flex-end}
 .meta{margin:.5rem 0 1.25rem}
 a:focus-visible,summary:focus-visible{outline:2px solid var(--text);outline-offset:2px}
@@ -933,6 +987,9 @@ a:focus-visible,summary:focus-visible{outline:2px solid var(--text);outline-offs
 .pts{position:absolute;inset:0}
 .pt{position:absolute;width:12px;height:12px;margin:0 0 -6px -6px;border-radius:50%;border:2px solid var(--surface)}
 .pt.low{opacity:.3}
+.pt.open{background:var(--surface)}
+.plot.short{height:140px}
+.lines path.dash{stroke-dasharray:4 4}
 .pt.over{width:0;height:0;border-radius:0;background:none!important;border:5px solid transparent;border-top:0;border-bottom:9px solid var(--text-2);margin:0 0 -2px -5px}
 .seg{display:block;border-top:2px solid var(--surface)}
 .col .seg:last-child{border-radius:4px 4px 0 0}
@@ -950,8 +1007,6 @@ th,td{padding:.4rem .5rem;border-bottom:1px solid var(--line);text-align:left;wh
 thead th{color:var(--text-2);font-weight:400;border-bottom-color:var(--text-2)}
 tbody th{font-weight:400}
 .n{text-align:right}
-.path{white-space:normal;min-width:9rem;max-width:24rem}
-.leaf{display:block;font-weight:700;overflow-wrap:anywhere}
 .dir{display:block;font-size:.75rem;color:var(--text-2);overflow-wrap:anywhere;font-weight:400}
 @media (max-width:540px){.mini-cell{display:none}th,td{padding:.4rem .3rem}}
 .data th,.data td{padding:.2rem .5rem}

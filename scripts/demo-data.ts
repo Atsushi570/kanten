@@ -166,9 +166,13 @@ for (let date = start; date <= end; date = addDays(date, 1)) {
     models: {},
   };
   if (!values["no-outcomes"]) {
-    const merged = weekend ? int(0, 1) : int(2, 6) + phase;
+    // About 1 to 3 merged pull requests per 100 interventions, as in real use. Every merge is by hand until the
+    // second initiative, after which some are left to auto-merge.
+    const raw = weekend ? int(0, 1) : int(2, 6) + phase;
+    const merged = weekend ? 0 : Math.max(0, raw - 5);
+    const auto = Math.min(merged, int(0, 2));
     daily.outcomes = {
-      github: { mergedPrs: merged, manualMerges: Math.min(merged, int(0, 2)) },
+      github: { mergedPrs: merged, manualMerges: phase === 2 ? merged - auto : merged },
       orca: { itemsCompleted: int(0, 4), automationRuns: { completed: int(1, 6) } },
     };
   }

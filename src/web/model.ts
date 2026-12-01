@@ -146,15 +146,42 @@ export interface WindowStats {
 export interface Headline {
   /** The last 7 days, ending today, and the 7 days before them. */
   week: { from: string; to: string };
-  extraneousShare: Delta;
-  autonomy: Delta;
-  /** The 7-day moving average: interventions of the 7 days over 7. */
-  interventionsPerDay: Delta;
-  lateNightShare: Delta;
   /** Daily medians weighted by their counts. See `Weighted`. */
   waitMedianMs: Delta;
-  /** null when no day in view has outcome data. */
-  outcomesPerIntervention: Delta | null;
+}
+
+/**
+ * One week, Monday to Sunday, pooled: each value is the sum of its numerator over the sum of its denominator
+ * for the days of the week, not an average of daily values.
+ */
+export interface WeekPoint {
+  /** The Monday. */
+  from: string;
+  /** The Sunday. */
+  to: string;
+  /** The week has today in it, so it is not over and its values still change. */
+  partial: boolean;
+  /** Days of the week with a daily file. */
+  days: number;
+  interventions: number;
+  agentTurns: number;
+  /** Agent turns over interventions. null with no interventions. */
+  autonomy: number | null;
+  /** Merged pull requests, from the days that have `outcomes.github` only. null when no day of the week has it. */
+  pr: WeekPrs | null;
+}
+
+export interface WeekPrs {
+  /** Days of the week with `outcomes.github`. */
+  days: number;
+  /** Interventions of those days only, so that days without GitHub data do not lower the ratio. */
+  interventions: number;
+  merged: number;
+  manual: number;
+  /** Merged pull requests per 100 interventions. null with no interventions on those days. */
+  per100: number | null;
+  /** Merges that were not manual over all merges. null with no merges. */
+  autoShare: number | null;
 }
 
 export interface TrendPoint {
@@ -268,6 +295,10 @@ export interface Model {
   categories: string[];
   bars: DayBar[];
   trend: TrendPoint[];
+  /** The weeks of the range, at least `MIN_WEEKS`, without the leading weeks that have no daily file. */
+  weeks: WeekPoint[];
+  /** Initiatives from the first week shown on, for the weekly chart, which may reach back before the range. */
+  weekInitiatives: NumberedInitiative[];
   /** Interventions by weekday (0 = Monday) and local hour. */
   heatmap: number[][];
   projects: ProjectRow[];
@@ -282,12 +313,18 @@ export interface Model {
     pushback: number;
     outcomes: number | null;
   };
-  initiatives: Initiative[];
+  initiatives: NumberedInitiative[];
   /** False when the cost estimate is turned off: no cost is shown. */
   cost: boolean;
   plan: PlanUsage;
   problems: string[];
 }
+
+/**
+ * An initiative with the number it is drawn with. The numbers count from the first initiative on the screen, so
+ * one initiative has the same number on the weekly chart and on the daily ones.
+ */
+export type NumberedInitiative = Initiative & { n: number };
 
 export const RANGE_CHOICES = [14, 28, 90, "all"] as const;
 export type RangeChoice = (typeof RANGE_CHOICES)[number];
@@ -307,18 +344,76 @@ export function parseView(v: string | null): ViewChoice {
   return v === "count" ? "count" : "share";
 }
 
-/** Days in a moving average and in each week of the headline. */
+/** Days in a moving average and in each window of the wait times compared week on week. */
 export const WINDOW_DAYS = 7;
+/** The weekly chart shows at least this many weeks, also when the range is shorter. */
+export const MIN_WEEKS = 12;
 
 /**
  * The first date the screen needs for a range: the range itself with the 6 days before it for the moving
- * averages, the two weeks of the headline, and the month before this one for the tokens of the month.
+ * averages, the two weeks of the wait times, the weeks of the weekly chart, and the month before this one for
+ * the tokens of the month.
  */
 export function firstDateNeeded(today: string, range: RangeChoice): string | null {
   if (range === "all") return null;
   const forRange = addDays(today, -Math.max(range + WINDOW_DAYS - 1, 2 * WINDOW_DAYS) + 1);
+  const forWeeks = firstWeekDay(today, addDays(today, -range + 1));
   const monthBefore = previousMonthSpan(today).from;
-  return [forRange, monthBefore].sort()[0] as string;
+  return [forRange, forWeeks, monthBefore].sort()[0] as string;
+}
+
+/** The Monday of the week of `date`. */
+export function mondayOf(date: string): string {
+  return addDays(date, -weekdayMon0(date));
+}
+
+/** The Monday the weekly chart starts from: the week of `from`, or `MIN_WEEKS` weeks back when that is earlier. */
+function firstWeekDay(today: string, from: string): string {
+  const minWeeks = addDays(mondayOf(today), -7 * (MIN_WEEKS - 1));
+  return [mondayOf(from), minWeeks].sort()[0] as string;
+}
+
+function weeklyPoints(days: Map<string, DailyFile>, today: string, from: string): WeekPoint[] {
+  const out: WeekPoint[] = [];
+  for (let monday = firstWeekDay(today, from); monday <= today; monday = addDays(monday, 7)) {
+    const to = addDays(monday, 6);
+    let seen = 0;
+    let interventions = 0;
+    let agentTurns = 0;
+    let pr: WeekPrs | null = null;
+    for (const date of datesBetween(monday, to)) {
+      const d = days.get(date);
+      if (!d) continue;
+      seen++;
+      interventions += d.totals.interventions;
+      agentTurns += num(d.totals.agentTurns?.count);
+      const g = d.outcomes?.github;
+      if (g) {
+        pr ??= { days: 0, interventions: 0, merged: 0, manual: 0, per100: null, autoShare: null };
+        pr.days++;
+        pr.interventions += d.totals.interventions;
+        pr.merged += num(g.mergedPrs);
+        pr.manual += num(g.manualMerges);
+      }
+    }
+    if (pr) {
+      pr.per100 = pr.interventions === 0 ? null : (pr.merged / pr.interventions) * 100;
+      pr.autoShare = pr.merged === 0 ? null : (pr.merged - pr.manual) / pr.merged;
+    }
+    // Weeks before the first daily file are left out; empty weeks after it stay, as gaps.
+    if (seen === 0 && out.length === 0) continue;
+    out.push({
+      from: monday,
+      to,
+      partial: to >= today,
+      days: seen,
+      interventions,
+      agentTurns,
+      autonomy: interventions === 0 ? null : agentTurns / interventions,
+      pr,
+    });
+  }
+  return out;
 }
 
 /** From the first of the month before to the same day of it, or its last day when it is shorter. */
@@ -353,6 +448,11 @@ export function buildModel(input: {
   const from =
     range === "all" ? (known[0] !== undefined && known[0] < today ? known[0] : today) : addDays(today, -range + 1);
   const dates = datesBetween(from, today);
+  const weeks = weeklyPoints(days, today, from);
+  const firstShown = [weeks[0]?.from ?? from, from].sort()[0] as string;
+  const shown: NumberedInitiative[] = input.initiatives
+    .filter((i) => i.date >= firstShown && i.date <= today)
+    .map((i, k) => ({ ...i, n: k + 1 }));
   // Whether outcomes are shown and what counts as one are decided by the days in view only.
   const inView = dates.flatMap((date) => days.get(date) ?? []);
   const hasOutcomes = inView.some((d) => d.outcomes != null);
@@ -479,7 +579,7 @@ export function buildModel(input: {
     range: { from, to: today, days: range },
     lastDataDate,
     timezone: input.timezone ?? (lastDataDate === null ? null : (days.get(lastDataDate)?.timezone ?? null)),
-    headline: headline(days, today, kpi, hasOutcomes, outcomeOf),
+    headline: headline(days, today),
     kpi,
     categories,
     bars,
@@ -494,6 +594,8 @@ export function buildModel(input: {
         avg: windowStats(days, datesBetween(addDays(date, -WINDOW_DAYS + 1), date), kpi),
       };
     }),
+    weeks,
+    weekInitiatives: shown.filter((i) => i.date >= (weeks[0]?.from ?? from)),
     heatmap,
     projects: projectRows,
     workTypes: workTypeRows,
@@ -506,7 +608,7 @@ export function buildModel(input: {
       pushback: sum((b) => b.byCategory.pushback ?? 0),
       outcomes: totalOutcomes,
     },
-    initiatives: input.initiatives.filter((i) => i.date >= from && i.date <= today),
+    initiatives: shown.filter((i) => i.date >= from),
     cost: input.cost ?? true,
     plan: planUsage(days, dates, today, input.limits ?? [], input.timezone ?? "UTC", input.now ?? `${today}T23:59:59Z`),
     problems: load.problems,
@@ -617,41 +719,20 @@ function planUsage(
   };
 }
 
-function headline(
-  days: Map<string, DailyFile>,
-  today: string,
-  kpi: KpiOptions,
-  hasOutcomes: boolean,
-  outcomeOf: (d: DailyFile | undefined) => number,
-): Headline {
+function headline(days: Map<string, DailyFile>, today: string): Headline {
   const current = datesBetween(addDays(today, -WINDOW_DAYS + 1), today);
   const previous = datesBetween(addDays(today, -2 * WINDOW_DAYS + 1), addDays(today, -WINDOW_DAYS));
-  const extra = (dates: string[]) => {
-    let interventions = 0;
-    let outcomes = 0;
-    const wait = new Weighted();
+  const wait = (dates: string[]) => {
+    const w = new Weighted();
     for (const date of dates) {
       const d = days.get(date);
-      if (!d) continue;
-      interventions += d.totals.interventions;
-      outcomes += outcomeOf(d);
-      wait.add(d.totals.wait.medianMs, d.totals.wait.count);
+      if (d) w.add(d.totals.wait.medianMs, d.totals.wait.count);
     }
-    return { wait: wait.value(), outcomes: interventions === 0 ? null : outcomes / interventions };
+    return w.value();
   };
-  const c = windowStats(days, current, kpi);
-  const p = windowStats(days, previous, kpi);
-  const ce = extra(current);
-  const pe = extra(previous);
-  const delta = (k: keyof WindowStats): Delta => ({ current: c[k], previous: p[k] });
   return {
     week: { from: current[0] as string, to: today },
-    extraneousShare: delta("extraneousShare"),
-    autonomy: delta("autonomy"),
-    interventionsPerDay: delta("interventionsPerDay"),
-    lateNightShare: delta("lateNightShare"),
-    waitMedianMs: { current: ce.wait, previous: pe.wait },
-    outcomesPerIntervention: hasOutcomes ? { current: ce.outcomes, previous: pe.outcomes } : null,
+    waitMedianMs: { current: wait(current), previous: wait(previous) },
   };
 }
 
