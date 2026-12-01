@@ -297,10 +297,16 @@ function drawnSegments(html: string): Record<string, number[][]> {
         .trim()
         .split(/[\s,]+/)
         .map(Number);
-      assert.ok((cmd === "M" || cmd === "L") && n.length === 2 && n.every(Number.isFinite), `cannot read ${d}`);
-      const p: [number, number] = [n[0] as number, n[1] as number];
-      if (cmd === "L" && at) list.push([...at, ...p]);
-      at = p;
+      assert.ok(
+        (cmd === "M" || cmd === "L") && n.length >= 2 && n.length % 2 === 0 && n.every(Number.isFinite),
+        `cannot read ${d}`,
+      );
+      // After the first pair, every further pair draws a line, also after M, as in SVG.
+      for (let k = 0; k < n.length; k += 2) {
+        const p: [number, number] = [n[k] as number, n[k + 1] as number];
+        if ((cmd === "L" || k > 0) && at) list.push([...at, ...p]);
+        at = p;
+      }
     }
   }
   out.solid ??= [];
