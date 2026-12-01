@@ -1,5 +1,4 @@
 import { createServer, type Server } from "node:http";
-import { homedir } from "node:os";
 import type { Initiative } from "../config.ts";
 import { readLimitSamples } from "../limits.ts";
 import { addDays, localDateHour } from "../time.ts";
@@ -15,7 +14,6 @@ export interface ServeOptions {
   cost: boolean;
   /** For tests. Defaults to the clock. */
   now?: () => number;
-  home?: string;
 }
 
 /**
@@ -33,7 +31,6 @@ const SECURITY_HEADERS = {
 /** The daily files are read again on every request, so the page shows what the last `collect` wrote. */
 export function createWebServer(opts: ServeOptions): Server {
   const now = opts.now ?? Date.now;
-  const home = opts.home ?? homedir();
   return createServer((req, res) => {
     let url: URL;
     try {
@@ -78,7 +75,7 @@ export function createWebServer(opts: ServeOptions): Server {
         now: new Date(at).toISOString(),
         cost: opts.cost,
       });
-      html = renderPage(model, { home, view: parseView(url.searchParams.get("view")) });
+      html = renderPage(model, { view: parseView(url.searchParams.get("view")) });
     } catch (err) {
       res.writeHead(500, { ...SECURITY_HEADERS, "content-type": "text/plain; charset=utf-8" });
       res.end(`kanten: ${(err as Error).message}\n`);
