@@ -272,26 +272,31 @@ function allInitiatives(model: Model): NumberedInitiative[] {
  * that says what was compared. HTML.
  */
 export function autonomyAnswer(model: Model): { main: string; sub: string } {
-  const fmt = (v: number) => fmtNum(v, 1);
   const weeksText = (s: WeekSpan) => `${s.weeks} 週（${shortDate(s.from)}〜${shortDate(s.to)}）`;
   const effects = model.effects;
   const compared = effects.filter((e) => e.before !== null && e.after !== null);
   const latest = compared.at(-1);
+  /** Why an initiative was not compared, as the end of a sentence. */
+  const why = (e: AutonomyEffect) =>
+    e.after === null && e.afterPending
+      ? "あとの週がまだ終わっていないので"
+      : e.before === null && e.after === null
+        ? "前にもあとにも介入のある終わった週が無いので"
+        : e.before === null
+          ? "前に介入のある終わった週が無いので"
+          : "次の施策までに、介入のある終わった週が無いので";
   const pending = effects
     .filter((e) => e.initiative.n > (latest?.initiative.n ?? 0))
-    .map((e) =>
-      e.after === null
-        ? `施策 ${e.initiative.n}（${shortDate(e.initiative.date)}）は、あとの週がまだ終わっていないので比べていない。`
-        : `施策 ${e.initiative.n}（${shortDate(e.initiative.date)}）は、前の週のデータが無いので比べていない。`,
-    );
+    .map((e) => `施策 ${e.initiative.n}（${shortDate(e.initiative.date)}）は、${why(e)}比べていない。`);
   if (latest?.before && latest.after) {
     const { initiative: ini, before, after } = latest;
-    const b = fmt(before.autonomy);
-    const a = fmt(after.autonomy);
-    const moved =
-      a === b || !isClearChange(before.autonomy, after.autonomy)
-        ? `ほぼ変わらない（${b} から ${a}）`
-        : ` ${b} から ${a} に${after.autonomy > before.autonomy ? "上がった" : "下がった"}`;
+    // One decimal, or two when one would show the same value on both sides.
+    const digits = fmtNum(before.autonomy, 1) === fmtNum(after.autonomy, 1) ? 2 : 1;
+    const b = fmtNum(before.autonomy, digits);
+    const a = fmtNum(after.autonomy, digits);
+    const moved = !isClearChange(before.autonomy, after.autonomy)
+      ? `ほぼ変わらない（${b} から ${a}）`
+      : ` ${b} から ${a} に${after.autonomy > before.autonomy ? "上がった" : "下がった"}`;
     return {
       main: esc(`施策 ${ini.n} のあと、自走度は${moved}。`),
       sub: esc(
@@ -304,24 +309,25 @@ export function autonomyAnswer(model: Model): { main: string; sub: string } {
   }
   if (pending.length > 0) {
     const e = effects.at(-1) as AutonomyEffect;
-    const head = `施策 ${e.initiative.n}（${shortDate(e.initiative.date)}）`;
     return {
       main: esc(
-        e.after === null
-          ? `${head}のあとの週がまだ終わっていないので、自走度の前後はまだ比べられない。`
-          : `${head}より前の週のデータが無いので、自走度の前後を比べられない。`,
+        `施策 ${e.initiative.n}（${shortDate(e.initiative.date)}）は、${why(e)}自走度の前後を${e.afterPending && e.after === null ? "まだ" : ""}比べられない。`,
       ),
       sub: esc(pending.slice(0, -1).join("")),
     };
   }
   const lastWeek = model.weeks.filter((w) => !w.partial && w.autonomy !== null).at(-1);
-  const hint = `設定の <code>initiatives</code> に施策の日付と名前を書くと、その前後の週の自走度を比べてここに書く。`;
+  const hint =
+    model.initiativeCount > 0
+      ? "期間を長くすると、前の施策の前後を比べる。"
+      : "設定の <code>initiatives</code> に施策の日付と名前を書くと、その前後の週の自走度を比べてここに書く。";
+  const head = model.initiativeCount > 0 ? "表示している週には施策が無い。" : "施策が登録されていない。";
   if (!lastWeek || lastWeek.autonomy === null) {
-    return { main: "終わった週のデータがまだ無いので、自走度は比べられない。", sub: hint };
+    return { main: esc(`${head}終わった週のデータもまだ無い。`), sub: hint };
   }
   return {
     main: esc(
-      `施策が登録されていない。直近の終わった週（${shortDate(lastWeek.from)}〜${shortDate(lastWeek.to)}）の自走度は ${fmt(lastWeek.autonomy)}。`,
+      `${head}直近の終わった週（${shortDate(lastWeek.from)}〜${shortDate(lastWeek.to)}）の自走度は ${fmtNum(lastWeek.autonomy, 1)}。`,
     ),
     sub: hint,
   };
@@ -389,12 +395,13 @@ function waitFact(model: Model): [string, string, string] {
   const d = h.waitMedianMs;
   const label = `待ち時間の中央値、直近 ${WINDOW_DAYS} 日（${shortDate(h.week.from)}〜${shortDate(h.week.to)}）`;
   const value = d.current === null ? "—" : fmtDuration(d.current);
-  if (d.previous === null) return [label, value, "前の 7 日のデータなし"];
+  if (d.previous === null) return [label, value, `前の ${WINDOW_DAYS} 日のデータなし`];
   const was = `前の ${WINDOW_DAYS} 日 ${esc(fmtDuration(d.previous))}`;
   if (d.current === null) return [label, value, was];
   const diff = d.current - d.previous;
-  const shown = fmtDuration(Math.abs(diff));
-  if (shown === fmtDuration(0) || !isClearChange(d.previous, d.current)) return [label, value, `${was}、ほぼ同じ`];
+  if (!isClearChange(d.previous, d.current)) return [label, value, `${was}、ほぼ同じ`];
+  // A clear change of a very short wait can round to 0 seconds.
+  const shown = Math.abs(diff) < 500 ? "1 秒足らず" : fmtDuration(Math.abs(diff));
   const longer = diff > 0;
   return [
     label,
@@ -635,11 +642,11 @@ function howToRead(model: Model): string {
   const items: [string, string][] = [
     [
       "自動化の進み具合",
-      `週は月曜から日曜までで、点はその週の介入をまとめた値である（移動平均ではない）。白抜きの点と破線は、まだ終わっていない今週の値である。施策の前後は、施策の日を含む週を除き、前とあとの終わった週を ${EFFECT_WEEKS} 週まで比べる。前とあとの週は、隣の施策の日で区切る。`,
+      `週は月曜から日曜までで、点はその週の介入をまとめた値である（移動平均ではない）。白抜きの点と破線は、まだ終わっていない今週の値である。施策の前後は、施策の日が週の途中ならその週を除き、前とあとの終わった週を ${EFFECT_WEEKS} 週まで比べる。施策の日が月曜なら、その週はあとに入れる。前とあとの週は、隣の施策の日で区切る。`,
     ],
     [
       "増減の書き方",
-      `前の値との差が前の値の ${Math.round(CLEAR_CHANGE * 100)}% に届いたときだけ「上がった」「下がった」と書き、矢印と色を付ける。それより小さい動きは「ほぼ変わらない」「ほぼ同じ」と書く。`,
+      `前の値との差が前の値の ${Math.round(CLEAR_CHANGE * 100)}% に届いたときだけ「上がった」「下がった」と書き、矢印と色を付ける。それより小さい動きは「ほぼ変わらない」「ほぼ同じ」と書く。判定は丸める前の値でする。`,
     ],
     ...(hasPrs
       ? ([
@@ -952,8 +959,9 @@ function dataTable(head: string[], rows: string[][]): string {
 
 /**
  * Colors follow the category, not its rank. New requests and decisions are the ink; the four kinds of extraneous
- * interventions are steps of one hue, so that how much of a bar is not ink reads as how much was extraneous.
- * Categories the bundled classifier does not return are neutral.
+ * interventions are steps of one hue, so that how much of a bar is in that hue reads as how much was extraneous.
+ * Unclassified interventions and categories the bundled classifier does not return are a neutral gray, apart
+ * from both.
  */
 function colorOf(c: string): string {
   const step = EXTRANEOUS_CATEGORIES.indexOf(c as (typeof EXTRANEOUS_CATEGORIES)[number]);

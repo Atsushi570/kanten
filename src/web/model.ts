@@ -315,6 +315,8 @@ export interface Model {
   weekInitiatives: NumberedInitiative[];
   /** Autonomy before and after each of `weekInitiatives`, in the same order. */
   effects: AutonomyEffect[];
+  /** Initiatives in the settings up to today, shown or not. */
+  initiativeCount: number;
   /** Interventions by weekday (0 = Monday) and local hour. */
   heatmap: number[][];
   projects: ProjectRow[];
@@ -346,7 +348,7 @@ export interface WeekSpan {
 
 /**
  * Autonomy in the finished weeks before an initiative and in those after it. A week the initiative falls in the
- * middle of belongs to neither side. Each side takes up to `EFFECT_WEEKS` weeks nearest the initiative and stops at
+ * middle of belongs to neither side; a week it starts on, its Monday, is after it. Each side takes up to `EFFECT_WEEKS` weeks nearest the initiative and stops at
  * the initiatives before and after it, so that the weeks after one initiative are the weeks before the next.
  * A side is null when it has no finished week with interventions.
  */
@@ -354,6 +356,8 @@ export interface AutonomyEffect {
   initiative: NumberedInitiative;
   before: WeekSpan | null;
   after: WeekSpan | null;
+  /** No week on the after side has finished yet, so `after` may still come. */
+  afterPending: boolean;
 }
 
 export const EFFECT_WEEKS = 4;
@@ -371,6 +375,7 @@ export function isClearChange(before: number, after: number): boolean {
 
 export function autonomyEffects(weeks: WeekPoint[], initiatives: NumberedInitiative[]): AutonomyEffect[] {
   const usable = weeks.filter((w) => !w.partial && w.interventions > 0);
+  const finished = weeks.filter((w) => !w.partial);
   const pool = (list: WeekPoint[]): WeekSpan | null => {
     const first = list[0];
     const last = list.at(-1);
@@ -385,10 +390,11 @@ export function autonomyEffects(weeks: WeekPoint[], initiatives: NumberedInitiat
     const before = usable
       .filter((w) => w.to < initiative.date && (prev === undefined || w.from >= prev))
       .slice(-EFFECT_WEEKS);
-    const after = usable
-      .filter((w) => w.from >= initiative.date && (next === undefined || w.to < next))
-      .slice(0, EFFECT_WEEKS);
-    return { initiative, before: pool(before), after: pool(after) };
+    const isAfter = (w: WeekPoint) => w.from >= initiative.date && (next === undefined || w.to < next);
+    const after = usable.filter(isAfter).slice(0, EFFECT_WEEKS);
+    // Without a next initiative, a week after this one may still finish; with one, the side is closed.
+    const afterPending = next === undefined && !finished.some(isAfter);
+    return { initiative, before: pool(before), after: pool(after), afterPending };
   });
 }
 
@@ -671,6 +677,7 @@ export function buildModel(input: {
     weeks,
     weekInitiatives,
     effects: autonomyEffects(weeks, weekInitiatives),
+    initiativeCount: input.initiatives.filter((i) => i.date <= today).length,
     heatmap,
     projects: projectRows,
     workTypes: workTypeRows,
