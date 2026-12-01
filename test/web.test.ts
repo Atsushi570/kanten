@@ -283,14 +283,23 @@ test("the weekly chart pools each week from Monday, and marks the week in progre
  */
 function drawnSegments(html: string): Record<string, number[][]> {
   const out: Record<string, number[][]> = {};
-  for (const m of html.matchAll(/<path (?:class="(\w+)" )?d="([^"]+)"/g)) {
-    const key = m[1] ?? "solid";
+  for (const [tag] of html.matchAll(/<path\b[^>]*>/g)) {
+    // Every path is read, whatever the order of its attributes; one without a line to read fails the test.
+    const d = /\sd="([^"]*)"/.exec(tag)?.[1];
+    assert.ok(d, `a path without d: ${tag}`);
+    const key = /\sclass="([^"]*)"/.exec(tag)?.[1] ?? "solid";
     out[key] ??= [];
     const list = out[key];
     let at: [number, number] | null = null;
-    for (const c of (m[2] as string).matchAll(/([ML])\s*([\d.]+)[\s,]+([\d.]+)/g)) {
-      const p: [number, number] = [Number(c[2]), Number(c[3])];
-      if (c[1] === "L" && at) list.push([...at, ...p]);
+    const commands = [...d.matchAll(/([A-Za-z])([^A-Za-z]*)/g)];
+    for (const [, cmd, args] of commands) {
+      const n = (args as string)
+        .trim()
+        .split(/[\s,]+/)
+        .map(Number);
+      assert.ok((cmd === "M" || cmd === "L") && n.length === 2 && n.every(Number.isFinite), `cannot read ${d}`);
+      const p: [number, number] = [n[0] as number, n[1] as number];
+      if (cmd === "L" && at) list.push([...at, ...p]);
       at = p;
     }
   }
