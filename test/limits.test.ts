@@ -231,8 +231,8 @@ test("a value that holds for hours shows when it was last read, on the line and 
     now: "2026-11-30T13:00:00.000Z",
   });
   const codex = model.plan.sources[0];
-  assert.equal(codex?.sevenDay?.at, "2026-11-30T12:00:00.000Z");
-  assert.deepEqual(model.plan.weeklyByDay.at(-1), { date: "2026-11-30", bySource: { codex: 10 } });
+  assert.equal(codex?.sevenDay[0]?.at, "2026-11-30T12:00:00.000Z");
+  assert.deepEqual(model.plan.weeklyByDay.at(-1), { date: "2026-11-30", bySource: { codex: [10] } });
   // The window started on 11/26 00:00 (day 9 of the range): 0 there, then the first and last reading of the run.
   assert.deepEqual(codex?.weekly[0]?.points, [
     { x: 9, usedPercent: 0 },
@@ -326,6 +326,26 @@ test("the same Claude Code limits are not written again on the next UTC day", ()
     readLimitSamples(dataDir, null).map((s) => s.ts),
     ["2026-11-30T23:59:00.000Z", "2026-12-01T00:02:00.000Z"],
   );
+});
+
+test("the same Claude Code limits are not written again when two accounts' readings come in turn", () => {
+  const dataDir = join(mkdtempSync(join(tmpdir(), "kanten-limits-")), "data");
+  const a = {
+    fiveHour: { usedPercent: 20, resetsAt: "2026-12-01T12:00:00.000Z" },
+    sevenDay: { usedPercent: 90, resetsAt: "2026-12-01T23:00:00.000Z" },
+  };
+  const b = {
+    fiveHour: { usedPercent: 5, resetsAt: "2026-12-01T13:50:00.000Z" },
+    sevenDay: { usedPercent: 3, resetsAt: "2026-12-05T21:00:00.000Z" },
+  };
+  const at = (m: number) => new Date(Date.UTC(2026, 11, 1, 9, m));
+  assert.equal(recordClaudeCodeLimits(dataDir, a, at(0)), true);
+  assert.equal(recordClaudeCodeLimits(dataDir, b, at(1)), true);
+  assert.equal(recordClaudeCodeLimits(dataDir, a, at(2)), false);
+  assert.equal(recordClaudeCodeLimits(dataDir, b, at(3)), false);
+  const grown = { ...b, sevenDay: { ...b.sevenDay, usedPercent: 4 } };
+  assert.equal(recordClaudeCodeLimits(dataDir, grown, at(4)), true);
+  assert.equal(readLimitSamples(dataDir, null).length, 3);
 });
 
 test("statusline-record never blanks the status line: no limits, no command, a broken config", () => {
@@ -469,14 +489,17 @@ test("the plan part shows each window's use and reset, the weekly trend and the 
     ["claude-code", "codex"],
   );
   const [claude, codex] = plan.sources;
-  assert.deepEqual(claude?.sevenDay, {
-    usedPercent: 35,
-    resetsAt: "2026-12-04T06:00:03.000Z",
-    at: "2026-11-30T06:00:00.000Z",
-    reset: false,
-  });
-  assert.equal(codex?.sevenDay?.reset, true);
-  assert.equal(codex?.fiveHour?.reset, false);
+  assert.deepEqual(claude?.sevenDay, [
+    { usedPercent: 35, resetsAt: "2026-12-04T06:00:03.000Z", at: "2026-11-30T06:00:00.000Z", reset: false },
+  ]);
+  assert.deepEqual(
+    codex?.sevenDay.map((w) => w.reset),
+    [true],
+  );
+  assert.deepEqual(
+    codex?.fiveHour.map((w) => w.reset),
+    [false],
+  );
   // Two windows for Claude Code. The second starts at 0 on 11/27 06:00, day 10.25 of the range from 11/17.
   assert.equal(claude?.weekly.length, 2);
   assert.deepEqual(claude?.weekly[1]?.points, [
@@ -484,7 +507,7 @@ test("the plan part shows each window's use and reset, the weekly trend and the 
     { x: 11.5, usedPercent: 10 },
     { x: 13.25, usedPercent: 35 },
   ]);
-  assert.deepEqual(plan.weeklyByDay.at(-1), { date: "2026-11-30", bySource: { "claude-code": 35 } });
+  assert.deepEqual(plan.weeklyByDay.at(-1), { date: "2026-11-30", bySource: { "claude-code": [35] } });
 
   assert.deepEqual(plan.month.current.tokens, { input: 500, output: 50, cache: 5150, total: 5700 });
   assert.equal(plan.month.current.daysWithData, 2);
@@ -516,6 +539,139 @@ test("the plan part shows each window's use and reset, the weekly trend and the 
   // With the cost estimate off, no cost and no note about unpriced responses.
   const noCost = renderPage({ ...model, cost: false });
   assert.doesNotMatch(noCost, /費用|\$\d|価格表/);
+});
+
+test("two accounts' weekly windows read in turn make a line each, and a window's line does not go down", () => {
+  const A = "2026-12-01T23:00:00.000Z";
+  const B = "2026-12-05T21:00:00.000Z";
+  const five = (resetsAt: string, used: number) => ({ usedPercent: used, resetsAt });
+  const s = (ts: string, week: number, resetsAt: string, fiveHour = five("2026-12-01T13:50:00.000Z", 10)) => ({
+    ...sample("claude-code", ts, week, resetsAt),
+    fiveHour,
+  });
+  const limits = [
+    // Account A alone until 11/30, then both in turn. A's sessions also report older values: 85 after 90.
+    s("2026-11-29T12:00:00.000Z", 80, A, five("2026-11-29T15:00:00.000Z", 30)),
+    s("2026-12-01T08:58:00.000Z", 90, A, five("2026-12-01T12:00:00.000Z", 40)),
+    s("2026-12-01T09:00:00.000Z", 1, B),
+    s("2026-12-01T09:02:00.000Z", 85, A, five("2026-12-01T12:00:00.000Z", 35)),
+    s("2026-12-01T09:04:00.000Z", 3, B, five("2026-12-01T13:50:03.000Z", 12)),
+    s("2026-12-01T09:06:00.000Z", 95, A, five("2026-12-01T12:00:00.000Z", 45)),
+    s("2026-12-01T09:08:00.000Z", 2, B),
+  ];
+  const model = buildModel({
+    load: { days: new Map([["2026-12-01", day("2026-12-01", { input: 1 })]]), problems: [] },
+    today: "2026-12-01",
+    range: 14,
+    initiatives: [],
+    kpi: KPI,
+    limits,
+    timezone: "UTC",
+    now: "2026-12-01T10:00:00.000Z",
+  });
+  const claude = model.plan.sources[0];
+  // One line per window, each from 0 at its start (A: 11/24 23:00, B: 11/28 21:00), never going down.
+  assert.deepEqual(
+    claude?.weekly.map((seg) => [seg.resetsAt, seg.reset, seg.points]),
+    [
+      [
+        A,
+        false,
+        [
+          { x: 6 + 23 / 24, usedPercent: 0 },
+          { x: 11.5, usedPercent: 80 },
+          { x: 13 + (8 + 58 / 60) / 24, usedPercent: 90 },
+          { x: 13 + (9 + 2 / 60) / 24, usedPercent: 90 },
+          { x: 13 + (9 + 6 / 60) / 24, usedPercent: 95 },
+        ],
+      ],
+      [
+        B,
+        false,
+        [
+          { x: 10 + 21 / 24, usedPercent: 0 },
+          { x: 13 + 9 / 24, usedPercent: 1 },
+          { x: 13 + (9 + 4 / 60) / 24, usedPercent: 3 },
+          { x: 13 + (9 + 8 / 60) / 24, usedPercent: 3 },
+        ],
+      ],
+    ],
+  );
+  // Both windows are current, the earliest reset first, with the highest value and the last time read.
+  assert.deepEqual(claude?.sevenDay, [
+    { usedPercent: 95, resetsAt: A, at: "2026-12-01T09:06:00.000Z", reset: false },
+    { usedPercent: 3, resetsAt: B, at: "2026-12-01T09:08:00.000Z", reset: false },
+  ]);
+  // The five-hour window of 11/29 has reset and is left out; the two of today stay, jitter merged.
+  assert.deepEqual(claude?.fiveHour, [
+    { usedPercent: 45, resetsAt: "2026-12-01T12:00:00.000Z", at: "2026-12-01T09:06:00.000Z", reset: false },
+    { usedPercent: 12, resetsAt: "2026-12-01T13:50:00.000Z", at: "2026-12-01T09:08:00.000Z", reset: false },
+  ]);
+  assert.deepEqual(model.plan.weeklyByDay.at(-1), { date: "2026-12-01", bySource: { "claude-code": [95, 3] } });
+  assert.deepEqual(model.plan.weeklyByDay.at(-3), { date: "2026-11-29", bySource: { "claude-code": [80] } });
+
+  const html = renderPage(model);
+  assert.ok(html.includes("Claude Code の週の枠 1"));
+  assert.ok(html.includes("Claude Code の週の枠 2"));
+  assert.ok(html.includes("別のアカウントでも使っている"));
+  assert.ok(html.includes('<td class="n">95% / 3%</td>'));
+  // A dot at the end of each window's line.
+  const weekly = html.slice(html.indexOf('id="h-weekly"'));
+  assert.equal(weekly.slice(0, weekly.indexOf("</section>")).match(/class="pt"/g)?.length, 2);
+});
+
+test("an unused five-hour window, reported as resetting five hours after each reading, counts once", () => {
+  const week = { usedPercent: 99, resetsAt: "2026-12-01T23:00:00.000Z" };
+  const s = (ts: string, used: number, resetsAt: string): LimitSample => ({
+    id: `claude-code:limits:${ts}`,
+    ts,
+    source: "claude-code",
+    fiveHour: { usedPercent: used, resetsAt },
+    sevenDay: week,
+  });
+  const model = buildModel({
+    load: { days: new Map(), problems: [] },
+    today: "2026-12-01",
+    range: 14,
+    initiatives: [],
+    kpi: KPI,
+    limits: [
+      s("2026-12-01T08:56:00.000Z", 19, "2026-12-01T09:20:00.000Z"),
+      s("2026-12-01T09:30:00.000Z", 0, "2026-12-01T14:30:00.000Z"),
+      s("2026-12-01T10:58:00.000Z", 0, "2026-12-01T15:50:00.000Z"),
+    ],
+    timezone: "UTC",
+    now: "2026-12-01T11:00:00.000Z",
+  });
+  assert.deepEqual(model.plan.sources[0]?.fiveHour, [
+    { usedPercent: 0, resetsAt: "2026-12-01T15:50:00.000Z", at: "2026-12-01T10:58:00.000Z", reset: false },
+  ]);
+});
+
+test("on the day a weekly window resets, the day's value is that of the new window only", () => {
+  const model = buildModel({
+    load: { days: new Map(), problems: [] },
+    today: "2026-11-30",
+    range: 14,
+    initiatives: [],
+    kpi: KPI,
+    limits: [
+      sample("claude-code", "2026-11-30T05:00:00.000Z", 97, "2026-11-30T06:00:00.000Z"),
+      sample("claude-code", "2026-11-30T08:00:00.000Z", 2, "2026-12-07T06:00:00.000Z"),
+    ],
+    timezone: "UTC",
+    now: "2026-11-30T12:00:00.000Z",
+  });
+  const claude = model.plan.sources[0];
+  assert.deepEqual(model.plan.weeklyByDay.at(-1)?.bySource, { "claude-code": [2] });
+  assert.deepEqual(
+    claude?.sevenDay.map((w) => w.usedPercent),
+    [2],
+  );
+  assert.deepEqual(
+    claude?.weekly.map((seg) => seg.reset),
+    [true, false],
+  );
 });
 
 test("without readings the plan part says how to start them", () => {

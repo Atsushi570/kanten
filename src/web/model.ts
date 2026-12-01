@@ -244,11 +244,14 @@ export interface OutcomeTotals {
   automationRunsCompleted: number | null;
 }
 
-/** The last reading of one window of a plan's usage limit. */
+/**
+ * One window of a plan's usage limit as last read. Use within a window only grows, so `usedPercent` is the
+ * highest reading of the window: a session that still reports an older value does not pull it down.
+ */
 export interface CurrentLimit {
   usedPercent: number;
   resetsAt: string;
-  /** When it was read. */
+  /** When the window was last read. */
   at: string;
   /** The window has reset since it was read, so the reading no longer holds. */
   reset: boolean;
@@ -257,22 +260,33 @@ export interface CurrentLimit {
 /** One weekly window: its readings from start to reset, at their places on the date axis. */
 export interface LimitSegment {
   resetsAt: string;
+  /** The window has reset by now. */
+  reset: boolean;
   /** `x` counts days from the start of the range: 2.5 is noon of the third day. */
   points: { x: number; usedPercent: number }[];
 }
 
 export interface SourceLimits {
   source: SessionSource;
-  fiveHour: CurrentLimit | null;
-  sevenDay: CurrentLimit | null;
+  /**
+   * The windows that have not reset yet, the earliest reset first. Two accounts of one agent each have a
+   * window of their own, at the same time, told apart by their reset times. When every window has reset,
+   * only the last one read, as reset. Empty without a reading.
+   */
+  fiveHour: CurrentLimit[];
+  sevenDay: CurrentLimit[];
+  /** A line per weekly window. Lines of two accounts' windows can overlap in time. */
   weekly: LimitSegment[];
 }
 
 export interface PlanUsage {
   /** Sources with at least one reading, Claude Code first. */
   sources: SourceLimits[];
-  /** The last reading of the weekly window on each day of the range, by source. */
-  weeklyByDay: { date: string; bySource: Partial<Record<SessionSource, number>> }[];
+  /**
+   * The weekly window's use at the day's last reading, by source: one value per window read that day that
+   * had not reset by then, the earliest reset first.
+   */
+  weeklyByDay: { date: string; bySource: Partial<Record<SessionSource, number[]>> }[];
   /** Tokens of this month up to today, and of the month before up to the same day. */
   month: { current: MonthTokens; previous: MonthTokens };
 }
@@ -640,8 +654,90 @@ function monthTokens(days: Map<string, DailyFile>, span: { from: string; to: str
 }
 
 const SOURCE_ORDER: SessionSource[] = ["claude-code", "codex"];
-/** Readings of one window can differ by a few seconds in their reset time; farther apart, they are two windows. */
+/**
+ * Readings of one window can differ by a few seconds in their reset time; farther apart, they are two
+ * windows: one after the other, or two accounts' windows side by side.
+ */
 const SAME_WINDOW_MS = 10 * 60_000;
+
+/** A reading of one window, with when it was taken. */
+interface WindowReading {
+  ts: string;
+  usedPercent: number;
+  resetsAt: string;
+}
+
+/** The readings of one window, oldest first. `resetsAt` is that of the last reading. */
+interface WindowRun {
+  resetsAt: string;
+  readings: WindowReading[];
+}
+
+/**
+ * Put the readings of one kind of window into windows by their reset time, not by what came just before:
+ * two accounts' readings can come in turn. Each reading's use is the highest of its window so far, since
+ * use only grows within a window and a session may report an older value. Windows are in the order of
+ * their first reading.
+ */
+function windowRuns(samples: LimitSample[], key: "fiveHour" | "sevenDay"): WindowRun[] {
+  const runs: WindowRun[] = [];
+  for (const s of samples) {
+    const w = s[key];
+    if (w === null) continue;
+    const at = Date.parse(w.resetsAt);
+    let run = runs.find((r) => Math.abs(at - Date.parse(r.resetsAt)) <= SAME_WINDOW_MS);
+    if (!run) {
+      run = { resetsAt: w.resetsAt, readings: [] };
+      runs.push(run);
+    }
+    const before = run.readings.at(-1)?.usedPercent ?? 0;
+    run.resetsAt = w.resetsAt;
+    run.readings.push({ ts: s.ts, usedPercent: Math.max(before, w.usedPercent), resetsAt: w.resetsAt });
+  }
+  return runs;
+}
+
+/** The windows that have not reset by now, the earliest reset first; or the last one read, as reset. */
+function currentLimits(runs: WindowRun[], nowMs: number): CurrentLimit[] {
+  const current = (r: WindowRun): CurrentLimit => {
+    const last = r.readings.at(-1) as WindowReading;
+    return { usedPercent: last.usedPercent, resetsAt: r.resetsAt, at: last.ts, reset: Date.parse(r.resetsAt) <= nowMs };
+  };
+  const live = runs
+    .map(current)
+    .filter((c) => !c.reset)
+    .sort((a, b) => a.resetsAt.localeCompare(b.resetsAt));
+  if (live.length > 0) return live;
+  const last = runs.reduce<WindowRun | undefined>(
+    (a, r) => (a === undefined || (r.readings.at(-1)?.ts ?? "") > (a.readings.at(-1)?.ts ?? "") ? r : a),
+    undefined,
+  );
+  return last === undefined ? [] : [current(last)];
+}
+
+/**
+ * The five-hour windows now: for each weekly window, the five-hour window of its last reading. Readings
+ * of one weekly window come from one account, and an account has one five-hour window at a time. An
+ * account that has not used its five hours reports a reset time five hours from the moment it is read, so
+ * its readings would otherwise look like a new window every hour.
+ */
+function currentFiveHour(own: LimitSample[], weeklyRuns: WindowRun[], nowMs: number): CurrentLimit[] {
+  const byWeek = new Map<WindowRun | null, LimitSample[]>();
+  for (const s of own) {
+    const week = s.sevenDay;
+    const at = week === null ? null : Date.parse(week.resetsAt);
+    const run =
+      at === null ? null : (weeklyRuns.find((r) => Math.abs(at - Date.parse(r.resetsAt)) <= SAME_WINDOW_MS) ?? null);
+    byWeek.set(run, [...(byWeek.get(run) ?? []), s]);
+  }
+  const runs = [...byWeek.values()].flatMap((list) => {
+    const last = list.filter((s) => s.fiveHour !== null).at(-1)?.fiveHour;
+    if (!last) return [];
+    const at = Date.parse(last.resetsAt);
+    return windowRuns(list, "fiveHour").filter((r) => Math.abs(at - Date.parse(r.resetsAt)) <= SAME_WINDOW_MS);
+  });
+  return currentLimits(runs, nowMs);
+}
 
 /**
  * Leave out the points inside a run of the same value: the line is the same without them. The first and
@@ -670,47 +766,51 @@ function planUsage(
   };
   const nowMs = Date.parse(now);
   const sorted = samples.filter((s) => s.ts <= now).sort((a, b) => a.ts.localeCompare(b.ts));
+  const lastOfDay = new Map<string, Partial<Record<SessionSource, number[]>>>();
   const sources = SOURCE_ORDER.flatMap((source): SourceLimits[] => {
     const own = sorted.filter((s) => s.source === source);
     if (own.length === 0) return [];
-    const current = (key: "fiveHour" | "sevenDay"): CurrentLimit | null => {
-      const last = own.filter((s) => s[key] !== null).at(-1);
-      const w = last?.[key];
-      if (!last || !w) return null;
-      return { ...w, at: last.ts, reset: Date.parse(w.resetsAt) <= nowMs };
-    };
-    const weekly: LimitSegment[] = [];
-    for (const s of own) {
-      const w = s.sevenDay;
-      if (w === null) continue;
-      let seg = weekly.at(-1);
-      if (!seg || Math.abs(Date.parse(w.resetsAt) - Date.parse(seg.resetsAt)) > SAME_WINDOW_MS) {
-        seg = { resetsAt: w.resetsAt, points: [] };
-        weekly.push(seg);
-        // The window starts empty: the line rises from 0 at its start, when that is in the range.
-        const start = new Date(Date.parse(w.resetsAt) - WINDOW_MS.sevenDay).toISOString();
-        const x0 = xOf(start);
-        if (x0 !== null && start <= s.ts) seg.points.push({ x: x0, usedPercent: 0 });
+    const weeklyRuns = windowRuns(own, "sevenDay");
+    const weekly = weeklyRuns.flatMap((run): LimitSegment[] => {
+      const points: LimitSegment["points"] = [];
+      // The window starts empty: the line rises from 0 at its start, when that is in the range.
+      const start = new Date(Date.parse(run.resetsAt) - WINDOW_MS.sevenDay).toISOString();
+      const x0 = xOf(start);
+      if (x0 !== null && start <= (run.readings[0] as WindowReading).ts) points.push({ x: x0, usedPercent: 0 });
+      for (const r of run.readings) {
+        const x = xOf(r.ts);
+        if (x !== null) points.push({ x, usedPercent: r.usedPercent });
       }
-      seg.resetsAt = w.resetsAt;
-      const x = xOf(s.ts);
-      if (x !== null) seg.points.push({ x, usedPercent: w.usedPercent });
+      if (points.length === 0) return [];
+      return [{ resetsAt: run.resetsAt, reset: Date.parse(run.resetsAt) <= nowMs, points: thin(points) }];
+    });
+    // A day's values: each window read that day, as of the day's last reading, unless it had reset by then.
+    const byDay = new Map<string, { lastTs: string; byRun: Map<WindowRun, WindowReading> }>();
+    for (const run of weeklyRuns) {
+      for (const r of run.readings) {
+        const date = localDateHour(r.ts, timezone).date;
+        const d = byDay.get(date) ?? { lastTs: r.ts, byRun: new Map() };
+        if (r.ts > d.lastTs) d.lastTs = r.ts;
+        d.byRun.set(run, r);
+        byDay.set(date, d);
+      }
+    }
+    for (const [date, d] of byDay) {
+      const values = [...d.byRun.values()]
+        .filter((r) => r.resetsAt > d.lastTs)
+        .sort((a, b) => a.resetsAt.localeCompare(b.resetsAt))
+        .map((r) => r.usedPercent);
+      if (values.length > 0) lastOfDay.set(date, { ...lastOfDay.get(date), [source]: values });
     }
     return [
       {
         source,
-        fiveHour: current("fiveHour"),
-        sevenDay: current("sevenDay"),
-        weekly: weekly.filter((seg) => seg.points.length > 0).map((seg) => ({ ...seg, points: thin(seg.points) })),
+        fiveHour: currentFiveHour(own, weeklyRuns, nowMs),
+        sevenDay: currentLimits(weeklyRuns, nowMs),
+        weekly,
       },
     ];
   });
-  const lastOfDay = new Map<string, Partial<Record<SessionSource, number>>>();
-  for (const s of sorted) {
-    if (s.sevenDay === null) continue;
-    const date = localDateHour(s.ts, timezone).date;
-    lastOfDay.set(date, { ...lastOfDay.get(date), [s.source]: s.sevenDay.usedPercent });
-  }
   const weeklyByDay = dates.map((date) => ({ date, bySource: lastOfDay.get(date) ?? {} }));
   const currentSpan = { from: `${today.slice(0, 8)}01`, to: today };
   return {

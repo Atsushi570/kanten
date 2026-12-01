@@ -654,10 +654,15 @@ function limitTiles(model: Model): string {
         ["の週の枠", s.sevenDay],
         ["の 5 時間の枠", s.fiveHour],
       ] as const
-    ).map(([label, w]) => limitTile(`${SOURCE_LABEL[s.source]} ${label}`, w, SOURCE_COLOR[s.source], tz)),
+    ).flatMap(([label, list]) => {
+      const name = `${SOURCE_LABEL[s.source]} ${label}`;
+      if (list.length === 0) return [limitTile(name, null, SOURCE_COLOR[s.source], tz)];
+      return list.map((w, i) => limitTile(list.length > 1 ? `${name} ${i + 1}` : name, w, SOURCE_COLOR[s.source], tz));
+    }),
   );
+  const several = sources.some((s) => s.sevenDay.length > 1 || s.fiveHour.length > 1);
   return `<div><h3 class="flush">利用上限の使用率</h3><div class="tiles">${tiles.join("")}</div>
-<p class="note">使用率は、プランの利用上限に対する割合である。上限はトークン数では公開されていない。Codex の値は <code>kanten collect</code> を実行したときに取り込む。</p></div>`;
+<p class="note">使用率は、プランの利用上限に対する割合である。上限はトークン数では公開されていない。${several ? "リセットの時刻が違う枠が同時にあるのは、別のアカウントでも使っているためである。リセットの早い枠から番号を付けた。" : ""}Codex の値は <code>kanten collect</code> を実行したときに取り込む。</p></div>`;
 }
 
 function limitTile(label: string, w: CurrentLimit | null, color: string, tz: string): string {
@@ -688,11 +693,15 @@ function weeklyChart(model: Model): string {
       }),
     )
     .join("");
+  // The last value of each window that has not reset; when all have, of the last line.
   const last = sources
-    .map((s) => {
-      const p = s.weekly.at(-1)?.points.at(-1);
-      if (!p) return "";
-      return `<span class="pt" style="left:${pct(p.x / n)};bottom:${pct(p.usedPercent / 100)};background:${SOURCE_COLOR[s.source]}" title="${esc(`${SOURCE_LABEL[s.source]} 最後の値 ${fmtNum(p.usedPercent, 0)}%`)}"></span>`;
+    .flatMap((s) => {
+      const live = s.weekly.filter((seg) => !seg.reset);
+      return (live.length > 0 ? live : s.weekly.slice(-1)).map((seg) => {
+        const p = seg.points.at(-1);
+        if (!p) return "";
+        return `<span class="pt" style="left:${pct(p.x / n)};bottom:${pct(p.usedPercent / 100)};background:${SOURCE_COLOR[s.source]}" title="${esc(`${SOURCE_LABEL[s.source]} 最後の値 ${fmtNum(p.usedPercent, 0)}%`)}"></span>`;
+      });
     })
     .join("");
   const inner = `<svg class="lines" viewBox="0 0 ${n} 100" preserveAspectRatio="none" aria-hidden="true">${paths}</svg><div class="pts">${last}</div>`;
@@ -703,7 +712,7 @@ function weeklyChart(model: Model): string {
       d.date,
       ...shown.map((src) => {
         const v = d.bySource[src];
-        return v === undefined ? "—" : `${fmtNum(v, 0)}%`;
+        return v === undefined ? "—" : v.map((x) => `${fmtNum(x, 0)}%`).join(" / ");
       }),
     ]),
   );
@@ -717,7 +726,7 @@ ${plotFrame(
   model.initiatives,
   (v) => `${v}%`,
 )}
-<p class="note">線は記録した使用率をつないだもので、週の枠がリセットされると 0 から始まる。表はその日の最後の値である。</p>
+<p class="note">線は記録した使用率をつないだもので、週の枠がリセットされると 0 から始まる。別のアカウントでも使っていると、リセットの時刻が違う枠の線が並ぶ。枠の中では使用率は下がらないので、古い値の記録では線を下げない。表はその日の最後の値で、枠が 2 つ以上ある日はリセットの早い枠から「/」で区切る。</p>
 ${table}
 </section>`;
 }
