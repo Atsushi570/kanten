@@ -324,16 +324,17 @@ const limitsModel = (limits: LimitSample[], today: string, now: string, timezone
     now,
   });
 
-test("a repeated Claude Code reading is written again after 10 minutes, so each day in the page's time zone has values", () => {
+test("a repeated Claude Code reading is written again in a new 15-minute slot, so each day in the page's time zone has values", () => {
   const dataDir = join(mkdtempSync(join(tmpdir(), "kanten-limits-")), "data");
   const windows = {
     fiveHour: { usedPercent: 20, resetsAt: "2026-12-01T18:00:00.000Z" },
     sevenDay: { usedPercent: 40, resetsAt: "2026-12-05T21:00:00.000Z" },
   };
-  // 23:00 and 01:00 in Tokyo: the same UTC day, two days on the page.
-  assert.equal(recordClaudeCodeLimits(dataDir, windows, new Date("2026-12-01T14:00:00Z")), true);
-  assert.equal(recordClaudeCodeLimits(dataDir, windows, new Date("2026-12-01T14:05:00Z")), false);
-  assert.equal(recordClaudeCodeLimits(dataDir, windows, new Date("2026-12-01T16:00:00Z")), true);
+  // 23:59 and 00:01 in Tokyo: two minutes apart, the same UTC day, two days on the page.
+  assert.equal(recordClaudeCodeLimits(dataDir, windows, new Date("2026-12-01T14:59:00Z")), true);
+  assert.equal(recordClaudeCodeLimits(dataDir, windows, new Date("2026-12-01T14:59:30Z")), false);
+  assert.equal(recordClaudeCodeLimits(dataDir, windows, new Date("2026-12-01T15:01:00Z")), true);
+  assert.equal(recordClaudeCodeLimits(dataDir, windows, new Date("2026-12-01T15:02:00Z")), false);
   const model = limitsModel(readLimitSamples(dataDir, null), "2026-12-02", "2026-12-01T17:00:00.000Z", "Asia/Tokyo");
   assert.deepEqual(
     model.plan.weeklyByDay.slice(-2).map((d) => d.bySource),
@@ -349,11 +350,13 @@ test("a window read again after another window reset keeps its last reading time
   };
   const b = {
     fiveHour: { usedPercent: 5, resetsAt: "2026-12-01T06:00:00.000Z" },
-    sevenDay: { usedPercent: 90, resetsAt: "2026-12-01T02:30:00.000Z" },
+    sevenDay: { usedPercent: 90, resetsAt: "2026-12-01T02:20:00.000Z" },
   };
-  assert.equal(recordClaudeCodeLimits(dataDir, a, new Date("2026-12-01T01:00:00Z")), true);
-  assert.equal(recordClaudeCodeLimits(dataDir, b, new Date("2026-12-01T02:00:00Z")), true);
-  assert.equal(recordClaudeCodeLimits(dataDir, a, new Date("2026-12-01T03:00:00Z")), true);
+  // All in the slot from 02:15 to 02:30; B resets at 02:20, between the last two readings.
+  assert.equal(recordClaudeCodeLimits(dataDir, a, new Date("2026-12-01T02:16:00Z")), true);
+  assert.equal(recordClaudeCodeLimits(dataDir, b, new Date("2026-12-01T02:17:00Z")), true);
+  assert.equal(recordClaudeCodeLimits(dataDir, a, new Date("2026-12-01T02:18:00Z")), false);
+  assert.equal(recordClaudeCodeLimits(dataDir, a, new Date("2026-12-01T02:21:00Z")), true);
   const model = limitsModel(readLimitSamples(dataDir, null), "2026-12-01", "2026-12-01T04:00:00.000Z", "UTC");
   assert.deepEqual(model.plan.weeklyByDay.at(-1)?.bySource, { "claude-code": [40] });
 });
