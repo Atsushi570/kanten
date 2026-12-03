@@ -122,7 +122,7 @@ test("Codex's usage limits are kept with their reset times, repeats included", a
   assert.equal(daily.totals.sessions, 1);
   assert.equal(daily.totals.apiResponses, 1);
 
-  // Reading again adds nothing, and a rebuild writes Codex's readings again without touching Claude Code's.
+  // Reading again adds nothing, and a rebuild keeps every reading.
   await collect(config);
   assert.equal(readLimitSamples(config.dataDir, null).length, 3);
   const claude: LimitSample = {
@@ -439,7 +439,7 @@ test("with pricing.enabled false no price table is fetched and no cost is writte
     assert.ok(d.totals.tokens.total > 0);
   }
 
-  // Turning it on again reads everything again, so the days get their cost back.
+  // Turning it on again writes every day again from the events, so the days get their cost back.
   const again = await collect({ ...config, pricing: { enabled: true, fetch: false } }, { warn: () => {} });
   assert.equal(again.rebuilt, true);
   const d = JSON.parse(readFileSync(join(config.dataDir, "daily", `${again.days[0]}.json`), "utf8")) as Daily;

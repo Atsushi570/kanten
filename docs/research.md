@@ -172,7 +172,7 @@ Claude Code には公式の OpenTelemetry による計測（環境変数 `CLAUDE
 
 ファイルごとに、読み終えたバイト位置、大きさ、更新時刻を状態ファイルに残す。次は続きから読む。ファイルが前より小さくなっていたら、最初から読み直す。出来事には冪等な ID（行の `uuid`、API の応答は `message.id` と `requestId` の組）を付け、何度読んでも重複しないようにする。待ち時間を測るための「最後の返事の終わりの時刻」も、ファイルごとに状態ファイルに残す。
 
-出来事は UTC の日付ごとのファイルに追記し、新しい出来事があった日だけ日ごとのデータを作り直す。読み方や数え方に関わる設定が変わったら、全部を読み直す。形は [data.md](data.md) に書いた。activity-weaver の収集の作り（収集元ごとに位置を持ち、1 つが失敗してもほかは進む）を引き継ぐ。
+出来事は UTC の日付ごとのファイルに追記し、新しい出来事があった日だけ日ごとのデータを作り直す。数え方に関わる設定が変わったら、保存済みの出来事から全部の日を作り直す。ログは読み直さない。形は [data.md](data.md) に書いた。activity-weaver の収集の作り（収集元ごとに位置を持ち、1 つが失敗してもほかは進む）を引き継ぐ。
 
 ### 出力
 
@@ -205,7 +205,7 @@ JSON で書き、`--config` で場所を渡す。渡さなければ `$XDG_CONFIG
 
 ### 追加の収集元：GitHub と Orca
 
-GitHub と Orca は、ログではなくコマンドの答えから成果を読む。ログと違って読み直せないもの（Orca の過去の状態）があるので、出来事とは別の `outcomes/` に置き、ログの読み直しでは消さない。決まりの細部は [data.md](data.md) に書いた。
+GitHub と Orca は、ログではなくコマンドの答えから成果を読む。ログと違って読み直せないもの（Orca の過去の状態）があるので、出来事とは別の `outcomes/` に置き、日ごとのデータの作り直しでは消さない。決まりの細部は [data.md](data.md) に書いた。
 
 - GitHub：`gh api graphql` の検索で、自分が作者か担当のマージ済みの PR を読む。手でマージしたかは、マージした人が `User` か、自動マージやマージキューの記録（`AUTO_MERGE_ENABLED_EVENT`・`ADDED_TO_MERGE_QUEUE_EVENT`）が無いかで決める。チェックが通った時刻は GitHub Actions の実行（`actions/runs?head_sha=`）から取る。activity-weaver の調査で、fine-grained の PAT では Checks API と commit status が 403 になり、Actions の実行は読めたからである。Actions 以外のチェック（外部の CI など）は見ていない。
 - Orca：`orca worktree list --json` のワークスペースを「項目」とし、ボードの状態（初期値は `todo`・`in-progress`・`in-review`・`completed`）を数える。`orca automations runs --json` で自動実行の状態を数える。Orca は状態が変わった時刻を返さないので、実行のたびの差分で完了を数える。完了の日付は、そのワークスペースの最後の操作の時刻で代える。フォルダーのワークスペースは `worktree list` に出ないので数えていない。

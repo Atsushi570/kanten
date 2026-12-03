@@ -135,6 +135,13 @@ export class SessionStarters {
     if (isPrompt && (s.prompt === null || isBefore(e, s.prompt))) s.prompt = e;
   }
 
+  /** The events that decide: the first of each session, and its first prompt. */
+  deciding(): KantenEvent[] {
+    return [...this.#sessions.values()].flatMap(({ first, prompt }) =>
+      prompt === null || prompt === first ? [first] : [first, prompt],
+    );
+  }
+
   result(): Map<string, Starter> {
     const starterOf = (first: KantenEvent, prompt: KantenEvent | null): Starter => {
       if (this.#isBot(first.project)) return "bot";

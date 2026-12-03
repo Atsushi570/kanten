@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import { asObject, ConfigError, checkKeys, excludeMatcher, optBool, optStrings } from "../config.ts";
 import {
   type CategoryRules,
@@ -9,9 +8,6 @@ import {
   type WorkTypeRules,
 } from "./defaults.ts";
 import type { Category, Classifier, ClassifyInput, WorkType } from "./index.ts";
-
-/** Bump when the matching itself changes, so that the next run classifies every log again. */
-const MATCHING_VERSION = 1;
 
 type Override<T> = Partial<T> & { replaceDefaults: boolean };
 
@@ -77,8 +73,6 @@ function merge<T extends object>(defaults: T, override: Override<T> | undefined)
  * Matching ignores case and full-width forms (NFKC). See docs/data.md for the details.
  */
 export class KeywordClassifier implements Classifier {
-  /** Changes when the rules change, bundled ones included, so that the logs are classified again. */
-  readonly fingerprint: string;
   readonly #categories: [Category, (text: string) => boolean][];
   readonly #projects: [WorkType, (project: string) => boolean][];
   readonly #workTypes: [WorkType, (text: string) => boolean][];
@@ -86,10 +80,6 @@ export class KeywordClassifier implements Classifier {
   constructor(config: ClassifyConfig = { categories: {}, workTypes: {} }) {
     const categories = CATEGORY_ORDER.map((c) => [c, merge(DEFAULT_CATEGORY_RULES[c], config.categories[c])] as const);
     const workTypes = WORK_TYPE_ORDER.map((w) => [w, merge(DEFAULT_WORK_TYPE_RULES[w], config.workTypes[w])] as const);
-    this.fingerprint = createHash("sha256")
-      .update(JSON.stringify({ v: MATCHING_VERSION, categories, workTypes }))
-      .digest("hex")
-      .slice(0, 16);
     this.#categories = categories.map(([c, r]) => [c, textMatcher(r.contains, r.regex, r.only)]);
     this.#projects = workTypes.map(([w, r]) => [w, excludeMatcher(r.projects)]);
     this.#workTypes = workTypes.map(([w, r]) => [w, textMatcher(r.contains, r.regex, [])]);

@@ -48,7 +48,7 @@ pnpm kanten serve
 
 定額のプラン（Claude の Max など、Codex のプラン）で使っていて、API の価格に換算した費用に意味が無いときは、設定に `"pricing": { "enabled": false }` を書く。費用の数字が画面から消え、価格表も取りに行かない。
 
-日ごとのデータの形（`schemaVersion`）が変わった版に上げたら、`pnpm kanten collect --rebuild` で作り直す。読み直すと、元のログがすでに消えている日のデータは失われるので、残したいときは先に `~/.local/share/kanten` を写しておく。
+日ごとのデータの形（`schemaVersion`）が変わった版に上げたら、`pnpm kanten collect --rebuild` で作り直す。付けなくても、次の `collect` が同じ作り直しをする。保存済みの出来事（`events/`）から作るので、元のログがすでに消えている日のデータも残る。
 
 bot のセッションは、設定の `botProjects` に書いた作業ディレクトリのパターンで見分ける。初期値は Orca の bot の置き場所である。
 
@@ -58,7 +58,7 @@ bot のセッションは、設定の `botProjects` に書いた作業ディレ�
 
 画面の「プランの利用状況」には、週の枠と 5 時間の枠の使用率を出す。上限はトークン数では公開されておらず、エージェントが報告する割合だけが分かる。
 
-Codex は、設定で `codex.enabled` を有効にすれば、`collect` がセッションのログから使用率を読む。前の版の kanten ですでに読んだログの分も入れるには、一度 `kanten collect --rebuild` を実行する。
+Codex は、設定で `codex.enabled` を有効にすれば、`collect` がセッションのログから使用率を読む。すでに読み終えたログの分は入らない。
 
 Claude Code はセッションのログに使用率を残さない。statusLine のコマンドに渡る JSON にだけ入るので、statusLine から `kanten statusline-record` を呼んで記録する。`~/.claude/settings.json` の `statusLine` を次のように書く。`/path/to/node` と `/path/to/kanten` は「常駐させる」の節と同じように置き換える。
 

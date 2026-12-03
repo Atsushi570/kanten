@@ -20,7 +20,7 @@ Usage:
 Options for collect:
   --config <path>      Config file (default: ${defaultConfigPath()})
   --since <YYYY-MM-DD> Skip events before this local date (overrides "since" in the config)
-  --rebuild            Forget what was read before and read every log again
+  --rebuild            Write every daily file again from the events kept (no log is read twice)
 
 Options for serve:
   --config <path>      Config file (default: ${defaultConfigPath()})
