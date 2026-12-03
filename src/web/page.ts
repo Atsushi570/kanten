@@ -254,7 +254,7 @@ ${weekPlot(
 ${initiativeList(allInitiatives(model))}
 ${table}`,
     {
-      aside: `<p class="span">週ごと（月曜から）、${esc(first.from)} 〜 ${esc(model.today)}</p>`,
+      aside: `<p class="span">週ごと（月曜から）、<span>${esc(first.from)} 〜 ${esc(model.today)}</span></p>`,
       cls: "lead",
     },
   );
@@ -744,7 +744,7 @@ ${table}`,
 // ---- plan usage ----
 
 const SOURCE_LABEL: Record<SessionSource, string> = { "claude-code": "Claude Code", codex: "Codex" };
-const SOURCE_COLOR: Record<SessionSource, string> = { "claude-code": "var(--ink)", codex: "var(--ink-2)" };
+const SOURCE_COLOR: Record<SessionSource, string> = { "claude-code": "var(--claude-code)", codex: "var(--codex)" };
 
 /** The plans' usage limits and the tokens, for people on a flat-rate plan rather than paying per token. */
 function planUsage(model: Model): string {
@@ -1070,20 +1070,21 @@ const FAVICON = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><re
 /*
  * The page is drawn in one ink, as on paper. The ink also draws the data that needs no attention; one hue in four
  * steps carries the extraneous interventions, and the accent is kept for the weekly lines at the top. The heatmap
- * is the ink in five steps. The logo and the section headings are set in a Mincho face, the rest in a Gothic one,
+ * is the ink in five steps. Claude Code and Codex are the one pair told apart by hue, as their lines cross; the two
+ * colors were checked with the dataviz validator as categorical colors in light and dark. The logo and the section headings are set in a Mincho face, the rest in a Gothic one,
  * both from the fonts on the machine: the page loads no web font.
  *
- * The lead section runs the full width and large; the sections below it are for reference, with the heading in a
- * left column, smaller type and shorter charts.
+ * Every section has its heading in a left column. The lead section is set larger, with taller charts; the sections
+ * below it are for reference.
  */
 const CSS = `
 :root{color-scheme:light;--bg:#ffffff;--surface:#ffffff;--surface-2:#edeef1;--text:#23272c;--text-2:#5e646c;--line:#dcdee2;
 --ink:#23272c;--ink-2:#626975;--ink-3:#a4abb8;--neutral:#cfd1d4;
---h1:#a4abb8;--h2:#828a96;--h3:#626975;--h4:#444b56;--h5:#282e38;${schemeVars("light")};
+--h1:#a4abb8;--h2:#828a96;--h3:#626975;--h4:#444b56;--h5:#282e38;--claude-code:#8a4fbf;--codex:#0b8a74;${schemeVars("light")};
 --serif:"Hiragino Mincho ProN","Yu Mincho","YuMincho","BIZ UDPMincho","Noto Serif JP","Noto Serif CJK JP",serif}
 @media (prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#151a21;--surface:#151a21;--surface-2:#21262d;--text:#dadee5;--text-2:#9fa5ae;--line:#2d3137;
 --ink:#dadee5;--ink-2:#8b939f;--ink-3:#4c535e;--neutral:#3b3d40;
---h1:#4c535e;--h2:#6b727e;--h3:#8b939f;--h4:#adb5c1;--h5:#d0d8e5;${schemeVars("dark")}}}
+--h1:#4c535e;--h2:#6b727e;--h3:#8b939f;--h4:#adb5c1;--h5:#d0d8e5;--claude-code:#a97be0;--codex:#2aa88e;${schemeVars("dark")}}}
 *{box-sizing:border-box}
 body{margin:0 auto;background:var(--bg);color:var(--text);font:15px/1.7 "BIZ UDPGothic","Hiragino Sans","Noto Sans JP","Noto Sans CJK JP",system-ui,sans-serif;padding:28px 28px 32px;max-width:1200px}
 @media (max-width:540px){body{padding:16px}}
@@ -1101,14 +1102,14 @@ a:focus-visible,summary:focus-visible{outline:2px solid var(--text);outline-offs
 .sec-head{display:flex;flex-direction:column;gap:.5rem;align-items:flex-start}
 .sec-body{min-width:0}
 .span{margin:0;color:var(--text-2);font-size:.8rem;font-variant-numeric:tabular-nums}
+.span span{white-space:nowrap}
 @media (max-width:860px){.sec{grid-template-columns:minmax(0,1fr)}.sec-head{flex-direction:row;flex-wrap:wrap;justify-content:space-between;align-items:baseline}}
-.sec.lead{grid-template-columns:minmax(0,1fr);border-top:2px solid var(--text);padding:1.25rem 0 2.25rem;font-size:1rem}
-.sec.lead .sec-head{flex-direction:row;flex-wrap:wrap;justify-content:space-between;align-items:baseline}
-.sec.lead h2{font-size:1.7rem;line-height:1.3}
+.sec.lead{border-top:2px solid var(--text);padding:1.25rem 0 2.25rem;font-size:1rem}
+.sec.lead h2{font-size:1.3rem;line-height:1.4}
 .sec.warn{border-top:2px solid var(--text)}
-.answer{font-size:1.45rem;line-height:1.5;font-weight:700;margin:.25rem 0 .35rem;max-width:30em}
-.answer-sub{color:var(--text-2);font-size:.85rem;margin:0 0 1.25rem;max-width:52em}
-@media (max-width:540px){h1{font-size:2rem}.sec.lead h2{font-size:1.4rem}.answer{font-size:1.2rem}}
+.answer{font-size:1.15rem;line-height:1.6;font-weight:700;margin:0 0 .35rem}
+.answer-sub{color:var(--text-2);font-size:.85rem;margin:0 0 1.25rem}
+@media (max-width:540px){h1{font-size:2rem}.answer{font-size:1.05rem}}
 .charts{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,26rem),1fr));gap:.5rem 2.5rem}
 .range{display:flex;border:1px solid var(--line);border-radius:6px;overflow:hidden}
 .range a{padding:.25rem .7rem;color:var(--text);text-decoration:none;font-size:.85rem;border-left:1px solid var(--line)}
