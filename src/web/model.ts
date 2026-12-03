@@ -1,6 +1,6 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { DAILY_SCHEMA_VERSION, type Daily, type Metrics } from "../aggregate/daily.ts";
+import { DAILY_SCHEMA_VERSION, type Daily, type Metrics, STARTERS, type Starter } from "../aggregate/daily.ts";
 import { checkDate, type Initiative } from "../config.ts";
 import type { SessionSource } from "../events.ts";
 import { type LimitSample, WINDOW_MS } from "../limits.ts";
@@ -97,13 +97,29 @@ function isMetrics(m: unknown): m is Metrics {
     typeof m.wait.away === "number" &&
     isRecord(m.tokens) &&
     typeof m.tokens.total === "number" &&
+    isByStarter(m.byStarter) &&
     (m.unpricedResponses === undefined || typeof m.unpricedResponses === "number")
+  );
+}
+
+function isByStarter(v: unknown): boolean {
+  return (
+    isRecord(v) &&
+    STARTERS.every((s) => {
+      const part = v[s];
+      if (!isRecord(part) || typeof part.durationMs !== "number" || !isRecord(part.tokens)) return false;
+      const t = part.tokens;
+      return NEW_TOKEN_KINDS.every((k) => typeof t[k] === "number");
+    })
   );
 }
 
 function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v);
 }
+
+/** The kinds of tokens of the weekly chart: all but `cacheRead`, which is large and says little about the work done. */
+const NEW_TOKEN_KINDS = ["input", "output", "cacheCreation5m", "cacheCreation1h"] as const;
 
 /** Categories in the order of the legend and the stack, bottom first. Their colors follow this order. */
 export const CATEGORY_ORDER = ["request", "operation", "ack", "pushback", "status"] as const;
@@ -130,17 +146,30 @@ export function isLateNight(hour: number, w: KpiOptions["lateNightHours"]): bool
 
 /**
  * The KPIs over a window of days. The ratios pool the days: the sum of the numerators over the sum of
- * the interventions, so a day weighs as much as it has interventions.
+ * the denominators, so a day weighs as much as it has interventions, or working time for the autonomy.
  */
 export interface WindowStats {
   /** null when no day in the window has a daily file. Days without one count as 0. */
   interventionsPerDay: number | null;
   /** Interventions in an extraneous category over all interventions. null with no interventions. */
   extraneousShare: number | null;
-  /** Agent turns over interventions. null with no interventions. */
+  /** See `autonomyOf`. */
   autonomy: number | null;
   /** Interventions in the late-night hours over all interventions. null with no interventions. */
   lateNightShare: number | null;
+}
+
+/**
+ * The share of sessions a tool started in the agent's working time. Bots are in neither the numerator nor the
+ * denominator. null with no working time of the two.
+ */
+export function autonomyOf(workMs: Record<Starter, number>): number | null {
+  const total = workMs.human + workMs.auto;
+  return total === 0 ? null : workMs.auto / total;
+}
+
+function zeroByStarter(): Record<Starter, number> {
+  return { human: 0, auto: 0, bot: 0 };
 }
 
 export interface Headline {
@@ -164,8 +193,11 @@ export interface WeekPoint {
   /** Days of the week with a daily file. */
   days: number;
   interventions: number;
-  agentTurns: number;
-  /** Agent turns over interventions. null with no interventions. */
+  /** The agent's working time (ms), by who started the session. */
+  workMs: Record<Starter, number>;
+  /** Tokens without cache reads, by who started the session. */
+  newTokens: Record<Starter, number>;
+  /** See `autonomyOf`. */
   autonomy: number | null;
   /** Merged pull requests, from the days that have `outcomes.github` only. null when no day of the week has it. */
   pr: WeekPrs | null;
@@ -338,7 +370,7 @@ export interface Model {
   problems: string[];
 }
 
-/** Finished weeks pooled: agent turns over interventions of all of them. */
+/** Finished weeks pooled: the autonomy over the working time of all of them. */
 export interface WeekSpan {
   from: string;
   to: string;
@@ -350,7 +382,7 @@ export interface WeekSpan {
  * Autonomy in the finished weeks before an initiative and in those after it. A week the initiative falls in the
  * middle of belongs to neither side; a week it starts on, its Monday, is after it. Each side takes up to `EFFECT_WEEKS` weeks nearest the initiative and stops at
  * the initiatives before and after it, so that the weeks after one initiative are the weeks before the next.
- * A side is null when it has no finished week with interventions.
+ * A side is null when it has no finished week with an autonomy.
  */
 export interface AutonomyEffect {
   initiative: NumberedInitiative;
@@ -374,15 +406,16 @@ export function isClearChange(before: number, after: number): boolean {
 }
 
 export function autonomyEffects(weeks: WeekPoint[], initiatives: NumberedInitiative[]): AutonomyEffect[] {
-  const usable = weeks.filter((w) => !w.partial && w.interventions > 0);
+  const usable = weeks.filter((w) => !w.partial && w.autonomy !== null);
   const finished = weeks.filter((w) => !w.partial);
   const pool = (list: WeekPoint[]): WeekSpan | null => {
     const first = list[0];
     const last = list.at(-1);
     if (!first || !last) return null;
-    const turns = list.reduce((s, w) => s + w.agentTurns, 0);
-    const interventions = list.reduce((s, w) => s + w.interventions, 0);
-    return { from: first.from, to: last.to, weeks: list.length, autonomy: turns / interventions };
+    const work = zeroByStarter();
+    for (const w of list) for (const s of STARTERS) work[s] += w.workMs[s];
+    const autonomy = autonomyOf(work);
+    return autonomy === null ? null : { from: first.from, to: last.to, weeks: list.length, autonomy };
   };
   return initiatives.map((initiative, i) => {
     const prev = initiatives[i - 1]?.date;
@@ -457,14 +490,19 @@ function weeklyPoints(days: Map<string, DailyFile>, today: string, from: string)
     const to = addDays(monday, 6);
     let seen = 0;
     let interventions = 0;
-    let agentTurns = 0;
+    const workMs = zeroByStarter();
+    const newTokens = zeroByStarter();
     let pr: WeekPrs | null = null;
     for (const date of datesBetween(monday, to)) {
       const d = days.get(date);
       if (!d) continue;
       seen++;
       interventions += d.totals.interventions;
-      agentTurns += num(d.totals.agentTurns?.count);
+      for (const s of STARTERS) {
+        const part = d.totals.byStarter[s];
+        workMs[s] += part.durationMs;
+        for (const k of NEW_TOKEN_KINDS) newTokens[s] += part.tokens[k];
+      }
       const g = d.outcomes?.github;
       if (g) {
         pr ??= { days: 0, interventions: 0, merged: 0, manual: 0, per100: null, autoShare: null };
@@ -487,8 +525,9 @@ function weeklyPoints(days: Map<string, DailyFile>, today: string, from: string)
       partial: to >= today,
       days: seen,
       interventions,
-      agentTurns,
-      autonomy: interventions === 0 ? null : agentTurns / interventions,
+      workMs,
+      newTokens,
+      autonomy: autonomyOf(workMs),
       pr,
     });
   }
@@ -926,7 +965,7 @@ function headline(days: Map<string, DailyFile>, today: string): Headline {
 export function windowStats(days: Map<string, DailyFile>, dates: string[], kpi: KpiOptions): WindowStats {
   let interventions = 0;
   let extraneous = 0;
-  let turns = 0;
+  const workMs = zeroByStarter();
   let lateNight = 0;
   let seen = 0;
   for (const date of dates) {
@@ -936,7 +975,7 @@ export function windowStats(days: Map<string, DailyFile>, dates: string[], kpi: 
     const t: Metrics = d.totals;
     interventions += t.interventions;
     for (const c of EXTRANEOUS_CATEGORIES) extraneous += num(t.byCategory[c]);
-    turns += num(t.agentTurns?.count);
+    for (const s of STARTERS) workMs[s] += t.byStarter[s].durationMs;
     t.byHour.forEach((n, h) => {
       if (h < 24 && isLateNight(h, kpi.lateNightHours)) lateNight += num(n);
     });
@@ -946,7 +985,7 @@ export function windowStats(days: Map<string, DailyFile>, dates: string[], kpi: 
     // A window with no file at all has no data, which is not the same as a window with no interventions.
     interventionsPerDay: seen === 0 ? null : interventions / dates.length,
     extraneousShare: share(extraneous),
-    autonomy: share(turns),
+    autonomy: autonomyOf(workMs),
     lateNightShare: share(lateNight),
   };
 }

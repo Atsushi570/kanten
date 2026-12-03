@@ -14,7 +14,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { DAILY_SCHEMA_VERSION, type Daily, type Metrics } from "../src/aggregate/daily.ts";
+import { DAILY_SCHEMA_VERSION, type Daily, emptyByStarter, type Metrics } from "../src/aggregate/daily.ts";
 import { collect } from "../src/collect.ts";
 import { parseConfig } from "../src/config.ts";
 import { type LimitSample, limitsFile, readLimitSamples, recordClaudeCodeLimits } from "../src/limits.ts";
@@ -460,6 +460,7 @@ function metrics(tokens: Partial<Metrics["tokens"]>, costUsd = 1.5): Metrics {
     apiResponses: 3,
     apiResponsesPerIntervention: 1.5,
     agentTurns: { count: 2, durationMs: 1000 },
+    byStarter: emptyByStarter(),
     tokens: { ...t, total: t.input + t.output + t.cacheCreation5m + t.cacheCreation1h + t.cacheRead },
     costUsd,
     unpricedResponses: 1,

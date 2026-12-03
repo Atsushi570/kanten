@@ -1,7 +1,14 @@
 import { createHash } from "node:crypto";
 import { appendFileSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { aggregateDay, type OutcomeSource, outcomeKey } from "./aggregate/daily.ts";
+import {
+  aggregateDay,
+  type OutcomeSource,
+  outcomeKey,
+  SessionStarters,
+  type Starter,
+  sessionKey,
+} from "./aggregate/daily.ts";
 import type { Classifier } from "./classify/index.ts";
 import { KeywordClassifier } from "./classify/keywords.ts";
 import { type Config, DEFAULT_INJECTED_PROMPTS, excludeMatcher } from "./config.ts";
@@ -157,10 +164,10 @@ export async function collect(config: Config, opts: CollectOptions = {}): Promis
     malformedLines += codex.malformedLines;
   }
   if (malformedLines > 0) warn(`skipped ${malformedLines} lines that were not valid JSON`);
-  appendEvents(
-    dataDir,
-    logEvents.filter((e) => e.type !== "rate-limits"),
-  );
+  const newEvents = logEvents.filter((e) => e.type !== "rate-limits");
+  // Before the new events are written: what they change about sessions that were already there.
+  const sessions = startersWith(dataDir, newEvents, excludeMatcher(config.botProjects), tz);
+  appendEvents(dataDir, newEvents);
   appendCodexLimitSamples(
     dataDir,
     logEvents.filter((e): e is RateLimitsEvent => e.type === "rate-limits").map(limitSample),
@@ -215,6 +222,7 @@ export async function collect(config: Config, opts: CollectOptions = {}): Promis
   const days = [
     ...new Set([
       ...affectedDays(dataDir, logEvents, tz),
+      ...sessions.changedDays,
       // After a rebuild, days that have only outcomes have to be written again too.
       ...(rewriteOutcomeDays ? allOutcomes(dataDir) : newOutcomes).map((e) => localDateHour(e.ts, tz).date),
     ]),
@@ -241,6 +249,7 @@ export async function collect(config: Config, opts: CollectOptions = {}): Promis
           awayThresholdMinutes: config.awayThresholdMinutes,
           pricing,
           isExcluded,
+          starters: sessions.starters,
           outcomeSources,
           includeRepo: repoFilter(config.github.repos, config.github.excludeRepos),
         },
@@ -287,6 +296,37 @@ function affectedDays(dataDir: string, events: KantenEvent[], tz: string): strin
     }
   }
   return [...days].sort();
+}
+
+/**
+ * Who started each session, from every event kept and the new ones, as a session can start long before the day
+ * it is counted on. `changedDays` are the days of the sessions whose starter the new events change, such as a
+ * session whose earlier rows could only be read now.
+ */
+function startersWith(
+  dataDir: string,
+  newEvents: KantenEvent[],
+  isBot: (project: string) => boolean,
+  tz: string,
+): { starters: Map<string, Starter>; changedDays: string[] } {
+  const all = new SessionStarters(isBot);
+  eachStoredEvent(dataDir, (e) => all.add(e));
+  const before = all.result();
+  for (const e of newEvents) all.add(e);
+  const starters = all.result();
+  const changed = new Set([...before].filter(([key, s]) => starters.get(key) !== s).map(([key]) => key));
+  const days = new Set<string>();
+  if (changed.size > 0) {
+    eachStoredEvent(dataDir, (e) => {
+      if (changed.has(sessionKey(e))) days.add(localDateHour(e.ts, tz).date);
+    });
+  }
+  return { starters, changedDays: [...days] };
+}
+
+/** One file at a time, so that the events of every day are not held at once. */
+function eachStoredEvent(dataDir: string, f: (e: KantenEvent) => void): void {
+  for (const file of jsonlFiles(join(dataDir, "events"))) readJsonl<KantenEvent>(file).forEach(f);
 }
 
 function fingerprintOf(config: Config, classifier: string): string {
@@ -397,16 +437,19 @@ function appendOutcomes(dataDir: string, events: OutcomeEvent[]): OutcomeEvent[]
 }
 
 function allOutcomes(dataDir: string): OutcomeEvent[] {
+  return jsonlFiles(join(dataDir, "outcomes")).flatMap((f) => readJsonl<OutcomeEvent>(f));
+}
+
+/** The paths of the JSONL files of a directory. A missing directory has none. */
+function jsonlFiles(dir: string): string[] {
   let files: string[];
   try {
-    files = readdirSync(join(dataDir, "outcomes"));
+    files = readdirSync(dir);
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === "ENOENT") return [];
     throw err;
   }
-  return files
-    .filter((f) => f.endsWith(".jsonl"))
-    .flatMap((f) => readJsonl<OutcomeEvent>(join(dataDir, "outcomes", f)));
+  return files.filter((f) => f.endsWith(".jsonl")).map((f) => join(dir, f));
 }
 
 function readJsonl<T>(file: string): T[] {

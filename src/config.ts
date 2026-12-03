@@ -13,6 +13,8 @@ export interface Config {
   since: string | null;
   /** Glob patterns on the working directory. A match also excludes everything below it. */
   excludeProjects: string[];
+  /** Glob patterns, written like `excludeProjects`. Sessions started in a matching directory are a bot's. */
+  botProjects: string[];
   /** Gaps longer than this are counted as "away" and left out of the wait statistics. */
   awayThresholdMinutes: number;
   /** `enabled: false` turns the cost estimate off: no price table is fetched and no cost is written or shown. */
@@ -75,13 +77,20 @@ export const DEFAULT_WEB_PORT = 8787;
 export const DEFAULT_LATE_NIGHT_HOURS = { from: 22, to: 3 };
 export const DEFAULT_LOW_DAY_INTERVENTIONS = 5;
 
+/** Where Orca runs its bots. */
+export const DEFAULT_BOT_PROJECTS = ["**/.orca/bots/**"];
+
 export class ConfigError extends Error {}
 
-/** Orca writes these into agent sessions as if typed. They are shipped as defaults. */
+/**
+ * Orca writes these into agent sessions as if typed, the last one for a parent agent that sends a note to its
+ * child with `orca terminal send`. They are shipped as defaults.
+ */
 export const DEFAULT_INJECTED_PROMPTS: PromptRule[] = [
   { regex: "^You have \\d+ (?:new )?orchestration messages?" },
   "Please carry out this task from my Orca coordinator",
   "[Orca:",
+  { regex: "^(?:<pasted_content\\b[^>]*>\\s*)?親(?:から|より)[:：]" },
 ];
 
 export function defaultConfigPath(env: NodeJS.ProcessEnv = process.env): string {
@@ -157,6 +166,7 @@ export function parseConfig(raw: unknown, env: NodeJS.ProcessEnv = process.env, 
     "dataDir",
     "since",
     "excludeProjects",
+    "botProjects",
     "awayThresholdMinutes",
     "pricing",
     "claudeCode",
@@ -250,6 +260,7 @@ export function parseConfig(raw: unknown, env: NodeJS.ProcessEnv = process.env, 
     dataDir: expandHome(optString(top.dataDir, `${where}: dataDir`) ?? defaultDataDir(env)),
     since,
     excludeProjects: optStrings(top.excludeProjects, `${where}: excludeProjects`),
+    botProjects: optStrings(top.botProjects, `${where}: botProjects`, DEFAULT_BOT_PROJECTS),
     awayThresholdMinutes: away,
     pricing: {
       enabled: optBool(pricing.enabled, `${where}: pricing.enabled`) ?? true,
@@ -368,7 +379,7 @@ export function optStrings(v: unknown, where: string, fallback: string[] = []): 
 }
 
 /**
- * A matcher for `excludeProjects`. `*` matches within one path segment and `**` across segments.
+ * A matcher for `excludeProjects` and `botProjects`. `*` matches within one path segment and `**` across segments.
  * A pattern that matches a directory also matches everything below it.
  */
 export function excludeMatcher(patterns: string[]): (project: string) => boolean {
