@@ -7,6 +7,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  rmSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
@@ -126,7 +127,7 @@ test("no message text reaches the data directory; the classifier sees it in memo
     },
     workType: ({ project }) => project.split("/").at(-1) ?? "",
   };
-  await collect(config, { classifier, classifierFingerprint: "test" });
+  await collect(config, { classifier });
   assert.ok(seen.includes("Fix the login bug"));
   assert.deepEqual(daily(config, "2026-11-13").totals.byCategory, {
     "ok-only": 1,
@@ -266,9 +267,11 @@ test("a subdirectory that cannot be read fails the run; the files beside it are 
   }
 });
 
-test("changing a setting that affects counting rebuilds from scratch", async () => {
+test("changing a setting that affects counting writes the daily files again from the events kept", async () => {
   const first = setup();
   await collect(first.config);
+  // The logs are gone, as when the agent has deleted its old ones.
+  rmSync(join(first.logs, ALPHA));
   const changed = { ...first.config, awayThresholdMinutes: 12 * 60 };
   const warnings: string[] = [];
   const result = await collect(changed, { warn: (m) => warnings.push(m) });
@@ -389,4 +392,299 @@ test("changing the initiatives or the server settings does not read the logs aga
   assert.equal(result.rebuilt, false);
   assert.equal(result.newEvents, 0);
   assert.deepEqual(warnings, []);
+});
+
+// ---- who started the session ----
+
+const row = (session: string, uuid: string, ts: string, cwd: string, rest: object) =>
+  JSON.stringify({ uuid, sessionId: session, timestamp: ts, cwd, ...rest });
+const prompt = (session: string, uuid: string, ts: string, cwd: string, text: string) =>
+  row(session, uuid, ts, cwd, { type: "user", origin: { kind: "human" }, message: { role: "user", content: text } });
+const worked = (session: string, uuid: string, ts: string, cwd: string, durationMs: number) =>
+  row(session, uuid, ts, cwd, { type: "system", subtype: "turn_duration", durationMs });
+const replied = (session: string, uuid: string, ts: string, cwd: string, output: number) =>
+  row(session, uuid, ts, cwd, {
+    type: "assistant",
+    requestId: `req_${uuid}`,
+    message: {
+      id: `msg_${uuid}`,
+      model: "claude-sonnet-4-5",
+      stop_reason: "end_turn",
+      usage: { input_tokens: 1, output_tokens: output, cache_read_input_tokens: 1000 },
+    },
+  });
+
+const RULES = { claudeCode: { injectedPrompts: ["[tool]"] } };
+/** An empty log directory with the given files, in UTC. */
+function starterSetup(files: Record<string, string[]>, overrides: Record<string, unknown> = {}) {
+  const root = mkdtempSync(join(tmpdir(), "kanten-starter-"));
+  const logs = join(root, "projects");
+  mkdirSync(join(logs, "p"), { recursive: true });
+  const write = (name: string, lines: string[]) =>
+    writeFileSync(join(logs, "p", `${name}.jsonl`), `${lines.join("\n")}\n`);
+  for (const [name, lines] of Object.entries(files)) write(name, lines);
+  const config = parseConfig({
+    timezone: "UTC",
+    dataDir: join(root, "data"),
+    pricing: { fetch: false },
+    ...overrides,
+    claudeCode: { projectsDirs: [logs], ...RULES.claudeCode },
+  });
+  return { config, write };
+}
+const workOf = (config: Config, date: string) =>
+  Object.fromEntries(Object.entries(daily(config, date).totals.byStarter).map(([k, v]) => [k, v.durationMs]));
+
+test("working time and tokens are split by who started the session", async () => {
+  const bot = "/home/demo/.orca/bots/helper";
+  const { config } = starterSetup({
+    human: [
+      prompt("h", "h1", "2026-11-13T10:00:00.000Z", "/work/a", "Please do this"),
+      replied("h", "h2", "2026-11-13T10:01:00.000Z", "/work/a", 10),
+      worked("h", "h3", "2026-11-13T10:01:01.000Z", "/work/a", 100),
+      // A tool's prompt later in the session does not change who started it.
+      prompt("h", "h4", "2026-11-13T11:00:00.000Z", "/work/a", "[tool] go on"),
+      worked("h", "h5", "2026-11-13T11:01:00.000Z", "/work/a", 200),
+    ],
+    auto: [
+      prompt("a", "a1", "2026-11-13T10:00:00.000Z", "/work/a", "[tool] start"),
+      replied("a", "a2", "2026-11-13T10:01:00.000Z", "/work/a", 20),
+      worked("a", "a3", "2026-11-13T10:01:01.000Z", "/work/a", 1000),
+      prompt("a", "a4", "2026-11-13T11:00:00.000Z", "/work/a", "Looks wrong"),
+      worked("a", "a5", "2026-11-13T11:01:00.000Z", "/work/a", 2000),
+    ],
+    // The directory of the first event counts: a person's message to a bot is the bot's session, and stays so.
+    bot: [
+      prompt("b", "b1", "2026-11-13T10:00:00.000Z", bot, "Hello bot"),
+      replied("b", "b2", "2026-11-13T10:01:00.000Z", "/work/a", 40),
+      worked("b", "b3", "2026-11-13T10:01:01.000Z", "/work/a", 10_000),
+    ],
+    nobody: [worked("n", "n1", "2026-11-13T10:00:00.000Z", "/work/a", 4000)],
+  });
+  await collect(config);
+  assert.deepEqual(workOf(config, "2026-11-13"), { human: 300, auto: 7000, bot: 10_000 });
+  const d = daily(config, "2026-11-13");
+  const s = d.totals.byStarter;
+  assert.deepEqual(
+    [s.human.tokens, s.auto.tokens, s.bot.tokens].map((t) => [t.output, t.cacheRead, t.total]),
+    [
+      [10, 1000, 1011],
+      [20, 1000, 1021],
+      [40, 1000, 1041],
+    ],
+  );
+  // The parts add up to the whole.
+  assert.equal(d.totals.agentTurns.durationMs, 17_300);
+  assert.equal(d.totals.tokens.total, 1011 + 1021 + 1041);
+  assert.equal(d.projects["/work/a"]?.byStarter.bot.durationMs, 10_000);
+});
+
+test("botProjects replaces the default pattern of bots", async () => {
+  const files = {
+    x: [
+      prompt("x", "x1", "2026-11-13T10:00:00.000Z", "/srv/robot/one", "Hello"),
+      worked("x", "x2", "2026-11-13T10:01:00.000Z", "/srv/robot/one", 1),
+    ],
+    y: [
+      prompt("y", "y1", "2026-11-13T10:00:00.000Z", "/home/demo/.orca/bots/one", "Hello"),
+      worked("y", "y2", "2026-11-13T10:01:00.000Z", "/home/demo/.orca/bots/one", 10),
+    ],
+  };
+  const { config } = starterSetup(files, { botProjects: ["/srv/robot"] });
+  await collect(config);
+  assert.deepEqual(workOf(config, "2026-11-13"), { human: 10, auto: 0, bot: 1 });
+});
+
+test("a session over several days keeps its starter, and each event counts on its own day", async () => {
+  const lines = [
+    prompt("l", "l1", "2026-11-10T23:00:00.000Z", "/work/a", "[tool] start"),
+    worked("l", "l2", "2026-11-10T23:10:00.000Z", "/work/a", 1),
+    // Far from the first day, so not in the files around that day, and after a person's message.
+    prompt("l", "l3", "2026-11-16T10:00:00.000Z", "/work/a", "And this"),
+    worked("l", "l4", "2026-11-16T10:10:00.000Z", "/work/a", 10),
+  ];
+  const once = starterSetup({ l: lines });
+  await collect(once.config);
+  assert.deepEqual(workOf(once.config, "2026-11-10"), { human: 0, auto: 1, bot: 0 });
+  assert.deepEqual(workOf(once.config, "2026-11-16"), { human: 0, auto: 10, bot: 0 });
+
+  // Also when the later day is read in a later run.
+  const twice = starterSetup({ l: lines.slice(0, 2) });
+  await collect(twice.config);
+  twice.write("l", lines);
+  const second = await collect(twice.config);
+  assert.deepEqual(second.days, ["2026-11-16"]);
+  assert.deepEqual(dailyFiles(twice.config), dailyFiles(once.config));
+});
+
+test("a session that started before since keeps its starter, read at once or in two runs", async () => {
+  const bot = "/home/demo/.orca/bots/helper";
+  const lines = [
+    prompt("h", "h1", "2026-11-01T10:00:00.000Z", "/work/a", "Please start"),
+    prompt("b", "b1", "2026-11-01T10:00:00.000Z", bot, "Hello"),
+    prompt("h", "h2", "2026-11-05T10:00:00.000Z", "/work/a", "[tool] go on"),
+    worked("h", "h3", "2026-11-05T10:10:00.000Z", "/work/a", 100),
+    worked("b", "b2", "2026-11-05T10:10:00.000Z", "/work/a", 7),
+  ];
+  const once = starterSetup({ l: lines }, { since: "2026-11-04" });
+  await collect(once.config);
+  assert.deepEqual(workOf(once.config, "2026-11-05"), { human: 100, auto: 0, bot: 7 });
+  const twice = starterSetup({ l: lines.slice(0, 2) }, { since: "2026-11-04" });
+  await collect(twice.config);
+  twice.write("l", lines);
+  await collect(twice.config);
+  assert.deepEqual(dailyFiles(twice.config), dailyFiles(once.config));
+  // A rebuild without `since` does not make days of the starts alone.
+  await collect({ ...once.config, since: null }, { rebuild: true });
+  assert.deepEqual(Object.keys(dailyFiles(once.config)), ["2026-11-05.json"]);
+  assert.deepEqual(workOf(once.config, "2026-11-05"), { human: 100, auto: 0, bot: 7 });
+});
+
+test("when the start of a session is read only later, its other days are written again", async () => {
+  const start = [prompt("s", "s1", "2026-11-10T10:00:00.000Z", "/work/a", "Please start")];
+  const rest = [
+    prompt("s", "s2", "2026-11-12T10:00:00.000Z", "/work/a", "[tool] go on"),
+    worked("s", "s3", "2026-11-12T10:10:00.000Z", "/work/a", 7),
+  ];
+  const { config, write } = starterSetup({ rest });
+  await collect(config);
+  assert.deepEqual(workOf(config, "2026-11-12"), { human: 0, auto: 7, bot: 0 });
+  write("start", start);
+  const result = await collect(config);
+  assert.deepEqual(result.days, ["2026-11-10", "2026-11-12"]);
+  assert.deepEqual(workOf(config, "2026-11-12"), { human: 7, auto: 0, bot: 0 });
+});
+
+test("a note a parent agent sent with orca terminal send is an injected prompt", async () => {
+  const notes = [
+    "親から: made-up note",
+    "親より：made-up note",
+    '<pasted_content id="ab12">\n親から: made-up note\n</pasted_content id="ab12">',
+  ];
+  const people = [
+    "親からの連絡を読んで",
+    "この件は親から: と書かれていた",
+    '<pasted_content id="ab12">\nmade-up log\n親から: note\n</pasted_content id="ab12">',
+  ];
+  const { config } = starterSetup({
+    notes: [...notes, ...people].map((text, i) => prompt("n", `n${i}`, `2026-11-13T10:0${i}:00.000Z`, "/work/a", text)),
+  });
+  await collect(config);
+  const t = daily(config, "2026-11-13").totals;
+  assert.equal(t.injectedPrompts, notes.length);
+  assert.equal(t.interventions, people.length);
+});
+
+// ---- what was read is never dropped ----
+
+const eventsOf = (config: Config) => {
+  const dir = join(config.dataDir, "events");
+  return Object.fromEntries(readdirSync(dir).map((f) => [f, readFileSync(join(dir, f), "utf8")]));
+};
+
+test("no setting, upgrade or --rebuild drops events or days whose logs are gone", async () => {
+  const { logs, config } = setup();
+  await collect(config);
+  const events = eventsOf(config);
+  const files = dailyFiles(config);
+  rmSync(logs, { recursive: true });
+  mkdirSync(logs);
+
+  const changes: [string, Config][] = [
+    ["--rebuild", config],
+    ["awayThresholdMinutes", { ...config, awayThresholdMinutes: 1 }],
+    ["botProjects", { ...config, botProjects: ["/work/alpha"] }],
+    ["pricing.enabled", { ...config, pricing: { enabled: false, fetch: false } }],
+    ["excludeProjects", { ...config, excludeProjects: [...config.excludeProjects, "/work/beta"] }],
+    ["since", { ...config, since: "2026-11-14" }],
+    ["timezone", { ...config, timezone: "UTC" }],
+    ["classify", { ...config, classify: parseConfig({ classify: { categories: { ack: { only: ["x"] } } } }).classify }],
+    ["codex", { ...config, codex: { ...config.codex, injectedPrompts: ["x"] } }],
+    ["claudeCode", { ...config, claudeCode: { ...config.claudeCode, injectedPrompts: ["x"], countSdkPrompts: true } }],
+    ["projectsDirs", { ...config, claudeCode: { ...config.claudeCode, projectsDirs: [join(logs, "other")] } }],
+  ];
+  for (const [name, changed] of changes) {
+    await collect(changed, { rebuild: name === "--rebuild" });
+    assert.deepEqual(eventsOf(config), events, name);
+    for (const f of Object.keys(files)) assert.ok(f in dailyFiles(config), `${name}: ${f}`);
+    // Back to the first settings: every day comes back as it was.
+    await collect(config, { rebuild: true });
+    const now = dailyFiles(config);
+    for (const [f, content] of Object.entries(files)) assert.equal(now[f], content, `${name}: ${f}`);
+  }
+
+  // An upgrade: the state and the days were written by an older version.
+  const statePath = join(config.dataDir, "state.json");
+  const state = JSON.parse(readFileSync(statePath, "utf8"));
+  writeFileSync(statePath, JSON.stringify({ ...state, fingerprint: "older" }));
+  for (const f of Object.keys(files)) {
+    const d = JSON.parse(files[f] as string);
+    delete d.totals.byStarter;
+    writeFileSync(join(config.dataDir, "daily", f), JSON.stringify({ ...d, schemaVersion: 1 }));
+  }
+  const upgraded = await collect(config);
+  assert.equal(upgraded.rebuilt, true);
+  assert.equal(upgraded.filesRead, 0);
+  assert.deepEqual(eventsOf(config), events);
+  for (const [f, content] of Object.entries(files)) assert.equal(dailyFiles(config)[f], content, f);
+  assert.equal((await collect(config)).rebuilt, false);
+
+  // A day with no events left to make it from stays as it is, and so do the events when the state is lost.
+  rmSync(join(config.dataDir, "events", "2026-11-14.jsonl"));
+  const left = eventsOf(config);
+  rmSync(statePath);
+  writeFileSync(join(config.dataDir, "daily", "2026-11-01.json"), "{}");
+  await collect(config, { rebuild: true });
+  assert.deepEqual(eventsOf(config), left);
+  assert.equal(dailyFiles(config)["2026-11-01.json"], "{}");
+});
+
+test("a new injected-prompt rule counts for the rows read from then on", async () => {
+  const before = prompt("r", "r1", "2026-11-13T10:00:00.000Z", "/work/a", "Nightly run");
+  const { config, write } = starterSetup({ r: [before] });
+  await collect(config);
+  const changed = { ...config, claudeCode: { ...config.claudeCode, injectedPrompts: ["Nightly"] } };
+  write("r", [before, prompt("r", "r2", "2026-11-14T10:00:00.000Z", "/work/a", "Nightly run")]);
+  await collect(changed, { rebuild: true });
+  assert.equal(daily(config, "2026-11-13").totals.interventions, 1);
+  assert.equal(daily(config, "2026-11-14").totals.injectedPrompts, 1);
+});
+
+test("after a change of time zone no day counts events of another day", async () => {
+  const { config, write } = starterSetup({
+    z: [prompt("z", "z1", "2026-11-13T23:30:00.000Z", "/work/a", "Late")],
+  });
+  await collect(config);
+  write("z", []);
+  const tokyo = { ...config, timezone: "Asia/Tokyo" };
+  await collect(tokyo);
+  assert.equal(daily(config, "2026-11-13").totals.interventions, 0);
+  assert.equal(daily(config, "2026-11-14").totals.interventions, 1);
+});
+
+test("a day whose events are gone keeps its counts, whatever makes its daily file be written again", async () => {
+  const { config, write } = starterSetup({
+    z: [
+      prompt("z", "z1", "2026-11-13T10:00:00.000Z", "/work/a", "One"),
+      prompt("z", "z2", "2026-11-14T10:00:00.000Z", "/work/a", "Two"),
+    ],
+  });
+  await collect(config);
+  const lost = dailyFiles(config)["2026-11-13.json"];
+  write("z", []);
+  rmSync(join(config.dataDir, "events", "2026-11-13.jsonl"));
+  // An outcome on that day makes it be written again too.
+  const merge = { id: "github:pr:x", ts: "2026-11-13T12:00:00Z", type: "merge", source: "github", repo: "o/r" };
+  mkdirSync(join(config.dataDir, "outcomes"));
+  writeFileSync(
+    join(config.dataDir, "outcomes", "2026-11-13.jsonl"),
+    `${JSON.stringify({ ...merge, manual: true, checkToMergeMs: null })}\n`,
+  );
+  const warnings: string[] = [];
+  const result = await collect({ ...config, timezone: "Asia/Tokyo" }, { warn: (m) => warnings.push(m) });
+  assert.equal(result.rebuilt, true);
+  await collect(config, { rebuild: true });
+  assert.equal(dailyFiles(config)["2026-11-13.json"], lost);
+  assert.equal(daily(config, "2026-11-14").totals.interventions, 1);
+  assert.ok(warnings.some((w) => w.startsWith("2026-11-13: kept")));
 });

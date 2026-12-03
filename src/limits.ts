@@ -1,4 +1,4 @@
-import { appendFileSync, mkdirSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { appendFileSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { SessionSource } from "./events.ts";
 
@@ -154,11 +154,6 @@ export function recordClaudeCodeLimits(dataDir: string, windows: LimitWindows, n
   mkdirSync(limitsDir(dataDir, "claude-code"), { recursive: true });
   appendFileSync(limitsFile(dataDir, "claude-code", today), `${JSON.stringify(sample)}\n`);
   return true;
-}
-
-/** Remove the readings of one source, to write them again from its logs. Other sources' directories stay as they are. */
-export function dropLimitSamples(dataDir: string, source: SessionSource): void {
-  rmSync(limitsDir(dataDir, source), { recursive: true, force: true });
 }
 
 /** Readings from the UTC day `from` on (all when null), oldest first. Lines that cannot be read are skipped. */

@@ -13,6 +13,7 @@ test("an empty config gets the defaults", () => {
   assert.equal(c.pricing.fetch, true);
   assert.equal(c.claudeCode.countSdkPrompts, false);
   assert.equal(c.since, null);
+  assert.deepEqual(c.botProjects, ["**/.orca/bots/**"]);
   assert.equal(c.codex.enabled, false);
   assert.equal(c.github.enabled, false);
   assert.equal(c.orca.enabled, false);

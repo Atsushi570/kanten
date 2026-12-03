@@ -278,7 +278,7 @@ test("the optional sources run only when enabled", async () => {
   assert.deepEqual(calls, []);
 });
 
-test("outcomes survive a rebuild of the logs, and days with only outcomes are written again", async () => {
+test("outcomes survive a rebuild, and days with only outcomes are written again", async () => {
   const config = setup({ orca: { enabled: true } });
   const { run } = fakeRun([
     [

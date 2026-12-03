@@ -160,9 +160,6 @@ test("the config adds keywords to the bundled ones, or replaces them", () => {
   assert.equal(c("マージした"), "request"); // replaced: the bundled operation words are gone
   assert.equal(custom.workType(input("anything", { project: "/work/handbook/ja" })), "docs");
   assert.equal(custom.workType(input("Which port does the dev server use?")), "other");
-
-  assert.notEqual(custom.fingerprint, keywords.fingerprint);
-  assert.equal(new KeywordClassifier().fingerprint, keywords.fingerprint);
 });
 
 test("mistakes in the classify section are reported", () => {

@@ -1,12 +1,21 @@
 import { createHash } from "node:crypto";
-import { appendFileSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { aggregateDay, type OutcomeSource, outcomeKey } from "./aggregate/daily.ts";
+import {
+  aggregateDay,
+  DAILY_SCHEMA_VERSION,
+  type Daily,
+  type OutcomeSource,
+  outcomeKey,
+  SessionStarters,
+  type Starter,
+  sessionKey,
+} from "./aggregate/daily.ts";
 import type { Classifier } from "./classify/index.ts";
 import { KeywordClassifier } from "./classify/keywords.ts";
 import { type Config, DEFAULT_INJECTED_PROMPTS, excludeMatcher } from "./config.ts";
 import type { KantenEvent, OutcomeEvent, RateLimitsEvent } from "./events.ts";
-import { appendCodexLimitSamples, dropLimitSamples, type LimitSample } from "./limits.ts";
+import { appendCodexLimitSamples, type LimitSample } from "./limits.ts";
 import { loadPricing } from "./pricing/index.ts";
 import { type FileState, readClaudeCode } from "./sources/claude-code/read.ts";
 import { type CodexFileState, readCodex } from "./sources/codex/read.ts";
@@ -19,7 +28,7 @@ const STATE_VERSION = 1;
 
 interface State {
   version: number;
-  /** Settings that change what is read or how it is counted. A change rebuilds everything. */
+  /** What the daily files are made with. A change writes them all again from the events kept. */
   fingerprint: string;
   sources: {
     "claude-code": { files: Record<string, FileState> };
@@ -45,11 +54,10 @@ interface SourceRun {
 }
 
 export interface CollectOptions {
+  /** Write every daily file again from the events kept. */
   rebuild?: boolean;
   /** Replaces the keyword classifier built from `config.classify`, for example with one that asks an LLM. */
   classifier?: Classifier;
-  /** Changes when the classifier's settings change, so that a new classifier triggers a rebuild. */
-  classifierFingerprint?: string;
   warn?: (msg: string) => void;
   fetchImpl?: typeof fetch;
   /** Runs `gh` and `orca`. Tests pass a fake. */
@@ -76,28 +84,17 @@ export async function collect(config: Config, opts: CollectOptions = {}): Promis
   const warn = opts.warn ?? (() => {});
   const dataDir = config.dataDir;
   const statePath = join(dataDir, "state.json");
-  const keywords = opts.classifier ? null : new KeywordClassifier(config.classify);
-  const classifier = opts.classifier ?? (keywords as KeywordClassifier);
-  const fingerprint = fingerprintOf(config, keywords?.fingerprint ?? opts.classifierFingerprint ?? "custom");
+  const classifier = opts.classifier ?? new KeywordClassifier(config.classify);
+  const fingerprint = fingerprintOf(config);
 
-  let state = readState(statePath);
-  let rebuilt = false;
-  if (opts.rebuild || (state !== null && state.fingerprint !== fingerprint)) {
-    if (!opts.rebuild) warn("settings changed since the last run; reading every log again");
-    rmSync(join(dataDir, "events"), { recursive: true, force: true });
-    rmSync(join(dataDir, "daily"), { recursive: true, force: true });
-    // Codex's readings are read again from its logs. Claude Code's come from the status line and cannot be.
-    dropLimitSamples(dataDir, "codex");
-    // Outcomes are kept, and so is what GitHub and Orca were last seen to be: Orca's past cannot be read again.
-    const { github, orca } = state?.sources ?? {};
-    const previousOutcomeSources = state?.outcomeSources;
-    state = { version: STATE_VERSION, fingerprint, sources: { "claude-code": { files: {} } } };
-    if (github) state.sources.github = github;
-    if (orca) state.sources.orca = orca;
-    if (previousOutcomeSources) state.outcomeSources = previousOutcomeSources;
-    rebuilt = true;
-  }
-  state ??= { version: STATE_VERSION, fingerprint, sources: { "claude-code": { files: {} } } };
+  const state: State = readState(statePath) ?? {
+    version: STATE_VERSION,
+    fingerprint,
+    sources: { "claude-code": { files: {} } },
+  };
+  // The events are kept: agents delete their old logs, so what was read from them cannot be read again.
+  const rebuilt = opts.rebuild === true || state.fingerprint !== fingerprint;
+  if (rebuilt && !opts.rebuild) warn("settings changed since the last run; writing every daily file again");
   state.fingerprint = fingerprint;
 
   const now = opts.now?.() ?? new Date();
@@ -109,7 +106,15 @@ export async function collect(config: Config, opts: CollectOptions = {}): Promis
   const keepFrom = since === null ? null : addDays(since, -1);
   // The day before `since` is kept too, so that a subagent's copy on the first day can find its parent.
   const inRange = (ts: string) => keepFrom === null || localDateHour(ts, tz).date >= keepFrom;
-  const keep = (e: KantenEvent) => !isExcluded(e.project) && inRange(e.ts);
+  const isBot = excludeMatcher(config.botProjects);
+  // A session that started before `since` still has to be known by who started it.
+  const early = new SessionStarters(isBot);
+  const keep = (e: KantenEvent) => {
+    if (isExcluded(e.project)) return false;
+    if (inRange(e.ts)) return true;
+    if (e.type !== "rate-limits") early.add(e);
+    return false;
+  };
   const runs: Record<string, SourceRun> = {};
   const logEvents: KantenEvent[] = [];
   let filesRead = 0;
@@ -157,10 +162,11 @@ export async function collect(config: Config, opts: CollectOptions = {}): Promis
     malformedLines += codex.malformedLines;
   }
   if (malformedLines > 0) warn(`skipped ${malformedLines} lines that were not valid JSON`);
-  appendEvents(
-    dataDir,
-    logEvents.filter((e) => e.type !== "rate-limits"),
-  );
+  const newEvents = logEvents.filter((e) => e.type !== "rate-limits");
+  // Before the new events are written: what they change about sessions that were already there.
+  const sessions = startersWith(dataDir, [...early.deciding(), ...newEvents], isBot, tz);
+  appendEvents(dataDir, newEvents);
+  appendSessionStarts(dataDir, early.deciding());
   appendCodexLimitSamples(
     dataDir,
     logEvents.filter((e): e is RateLimitsEvent => e.type === "rate-limits").map(limitSample),
@@ -214,13 +220,15 @@ export async function collect(config: Config, opts: CollectOptions = {}): Promis
 
   const days = [
     ...new Set([
-      ...affectedDays(dataDir, logEvents, tz),
+      ...(rebuilt ? storedDays(dataDir, tz) : affectedDays(dataDir, logEvents, tz)),
+      ...sessions.changedDays,
       // After a rebuild, days that have only outcomes have to be written again too.
       ...(rewriteOutcomeDays ? allOutcomes(dataDir) : newOutcomes).map((e) => localDateHour(e.ts, tz).date),
     ]),
   ]
     .sort()
-    .filter((d) => since === null || d >= since);
+    // A daily file from before a later `since` is written again too, not left as it was.
+    .filter((d) => since === null || d >= since || (rebuilt && existsSync(dailyFile(dataDir, d))));
   if (days.length > 0) {
     const pricing = config.pricing.enabled
       ? await loadPricing({
@@ -233,20 +241,26 @@ export async function collect(config: Config, opts: CollectOptions = {}): Promis
     mkdirSync(join(dataDir, "daily"), { recursive: true });
     for (const day of days) {
       const around = [addDays(day, -1), day, addDays(day, 1)];
+      const events = around.flatMap((d) => readJsonl<KantenEvent>(eventsFile(dataDir, d)));
+      if (cannotRemake(dataDir, day, tz, events)) {
+        warn(`${day}: kept the daily file as it was: the events it was made from are gone`);
+        continue;
+      }
       const daily = aggregateDay(
         day,
-        around.flatMap((d) => readJsonl<KantenEvent>(eventsFile(dataDir, d))),
+        events,
         {
           timezone: tz,
           awayThresholdMinutes: config.awayThresholdMinutes,
           pricing,
           isExcluded,
+          starters: sessions.starters,
           outcomeSources,
           includeRepo: repoFilter(config.github.repos, config.github.excludeRepos),
         },
         around.flatMap((d) => readJsonl<OutcomeEvent>(outcomesFile(dataDir, d))),
       );
-      writeAtomic(join(dataDir, "daily", `${day}.json`), `${JSON.stringify(daily, null, 2)}\n`);
+      writeAtomic(dailyFile(dataDir, day), `${JSON.stringify(daily, null, 2)}\n`);
     }
   }
 
@@ -264,6 +278,38 @@ export async function collect(config: Config, opts: CollectOptions = {}): Promis
     malformedLines,
     errors: Object.entries(runs).flatMap(([name, r]) => r.errors.map((e) => `${name}: ${e}`)),
   };
+}
+
+/**
+ * Every local day with an event, and the days written in another time zone: their events may all be on the next
+ * day now.
+ */
+function storedDays(dataDir: string, tz: string): string[] {
+  const days = new Set<string>();
+  eachStoredEvent(dataDir, (e) => days.add(localDateHour(e.ts, tz).date));
+  for (const day of dailyDates(dataDir)) if (readDaily(dataDir, day)?.timezone !== tz) days.add(day);
+  return [...days];
+}
+
+/**
+ * Whether the daily file there is would lose counts that cannot be made again: it counted sessions, and no event
+ * of its day, by the time zone it was written in or the one now, is kept.
+ */
+function cannotRemake(dataDir: string, day: string, tz: string, around: KantenEvent[]): boolean {
+  const has = (zone: string) => around.some((e) => localDateHour(e.ts, zone).date === day);
+  if (!existsSync(dailyFile(dataDir, day)) || has(tz)) return false;
+  const old = readDaily(dataDir, day);
+  if (old?.totals?.sessions === 0) return false;
+  // A file without a time zone is damaged, and may hold counts too.
+  return old?.timezone === undefined || !has(old.timezone);
+}
+
+function readDaily(dataDir: string, day: string): Daily | null {
+  try {
+    return JSON.parse(readFileSync(dailyFile(dataDir, day), "utf8")) as Daily;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -289,27 +335,51 @@ function affectedDays(dataDir: string, events: KantenEvent[], tz: string): strin
   return [...days].sort();
 }
 
-function fingerprintOf(config: Config, classifier: string): string {
-  // The price table, the data place, the initiatives and the server settings do not change what is read or counted.
-  // GitHub and Orca are asked again every run and do not change how the logs are read.
-  // Turning the cost estimate on or off does: every daily file has to get its cost, or lose it.
-  const {
-    pricing: { fetch: _fetch, ...pricing },
-    dataDir: _dataDir,
-    initiatives: _initiatives,
-    web: _web,
-    github: _github,
-    orca: _orca,
-    ...rest
-  } = config;
+/**
+ * Who started each session, from every event kept and the new ones, as a session can start long before the day
+ * it is counted on. `changedDays` are the days of the sessions whose starter the new events change, such as a
+ * session whose earlier rows could only be read now.
+ */
+function startersWith(
+  dataDir: string,
+  newEvents: KantenEvent[],
+  isBot: (project: string) => boolean,
+  tz: string,
+): { starters: Map<string, Starter>; changedDays: string[] } {
+  const all = new SessionStarters(isBot);
+  for (const e of readJsonl<KantenEvent>(sessionStartsFile(dataDir))) all.add(e);
+  eachStoredEvent(dataDir, (e) => all.add(e));
+  const before = all.result();
+  for (const e of newEvents) all.add(e);
+  const starters = all.result();
+  const changed = new Set([...before].filter(([key, s]) => starters.get(key) !== s).map(([key]) => key));
+  const days = new Set<string>();
+  if (changed.size > 0) {
+    eachStoredEvent(dataDir, (e) => {
+      if (changed.has(sessionKey(e))) days.add(localDateHour(e.ts, tz).date);
+    });
+  }
+  return { starters, changedDays: [...days] };
+}
+
+/** One file at a time, so that the events of every day are not held at once. */
+function eachStoredEvent(dataDir: string, f: (e: KantenEvent) => void): void {
+  for (const file of jsonlFiles(join(dataDir, "events"))) readJsonl<KantenEvent>(file).forEach(f);
+}
+
+/** Only what turns events into daily files. The settings of how logs are read apply to rows not read yet. */
+function fingerprintOf(config: Config): string {
+  const { timezone, awayThresholdMinutes, excludeProjects, botProjects, pricing } = config;
   return createHash("sha256")
     .update(
-      JSON.stringify(
-        // Left out while it is on, so that a data directory from before the setting is not read again.
-        pricing.enabled
-          ? { rest, classifier, defaults: DEFAULT_INJECTED_PROMPTS }
-          : { rest, classifier, defaults: DEFAULT_INJECTED_PROMPTS, pricing },
-      ),
+      JSON.stringify([
+        DAILY_SCHEMA_VERSION,
+        timezone,
+        awayThresholdMinutes,
+        excludeProjects,
+        botProjects,
+        pricing.enabled,
+      ]),
     )
     .digest("hex")
     .slice(0, 16);
@@ -333,6 +403,16 @@ function readState(path: string): State | null {
   return state;
 }
 
+function dailyDates(dataDir: string): string[] {
+  const dir = join(dataDir, "daily");
+  if (!existsSync(dir)) return [];
+  return readdirSync(dir).flatMap((f) => /^(\d{4}-\d{2}-\d{2})\.json$/.exec(f)?.[1] ?? []);
+}
+
+function dailyFile(dataDir: string, date: string): string {
+  return join(dataDir, "daily", `${date}.json`);
+}
+
 function eventsFile(dataDir: string, utcDate: string): string {
   return join(dataDir, "events", `${utcDate}.jsonl`);
 }
@@ -350,6 +430,17 @@ function appendEvents(dataDir: string, events: KantenEvent[]): void {
   }
   if (byDay.size > 0) mkdirSync(join(dataDir, "events"), { recursive: true });
   for (const [day, lines] of byDay) appendFileSync(eventsFile(dataDir, day), `${lines.join("\n")}\n`);
+}
+
+/** The events from before `since` that tell who started a session. They are not counted on any day. */
+function sessionStartsFile(dataDir: string): string {
+  return join(dataDir, "session-starts.jsonl");
+}
+
+function appendSessionStarts(dataDir: string, events: KantenEvent[]): void {
+  if (events.length === 0) return;
+  mkdirSync(dataDir, { recursive: true });
+  appendFileSync(sessionStartsFile(dataDir), events.map((e) => `${JSON.stringify(e)}\n`).join(""));
 }
 
 function repoFilter(repos: string[], excludeRepos: string[]): (repo: string) => boolean {
@@ -397,16 +488,19 @@ function appendOutcomes(dataDir: string, events: OutcomeEvent[]): OutcomeEvent[]
 }
 
 function allOutcomes(dataDir: string): OutcomeEvent[] {
+  return jsonlFiles(join(dataDir, "outcomes")).flatMap((f) => readJsonl<OutcomeEvent>(f));
+}
+
+/** The paths of the JSONL files of a directory. A missing directory has none. */
+function jsonlFiles(dir: string): string[] {
   let files: string[];
   try {
-    files = readdirSync(join(dataDir, "outcomes"));
+    files = readdirSync(dir);
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === "ENOENT") return [];
     throw err;
   }
-  return files
-    .filter((f) => f.endsWith(".jsonl"))
-    .flatMap((f) => readJsonl<OutcomeEvent>(join(dataDir, "outcomes", f)));
+  return files.filter((f) => f.endsWith(".jsonl")).map((f) => join(dir, f));
 }
 
 function readJsonl<T>(file: string): T[] {

@@ -9,7 +9,7 @@
 import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
-import { DAILY_SCHEMA_VERSION, type Metrics } from "../src/aggregate/daily.ts";
+import { DAILY_SCHEMA_VERSION, emptyByStarter, type Metrics } from "../src/aggregate/daily.ts";
 import type { SessionSource } from "../src/events.ts";
 import { type LimitSample, limitsFile, WINDOW_MS } from "../src/limits.ts";
 import { addDays } from "../src/time.ts";
@@ -88,10 +88,21 @@ function emptyMetrics(): Metrics {
     apiResponses: 0,
     apiResponsesPerIntervention: null,
     agentTurns: { count: 0, durationMs: 0 },
+    byStarter: emptyByStarter(),
     tokens: { input: 0, output: 0, cacheCreation5m: 0, cacheCreation1h: 0, cacheRead: 0, total: 0 },
     costUsd: 0,
     unpricedResponses: 0,
   };
+}
+
+function addTokens(m: Metrics, starter: keyof Metrics["byStarter"], tokens: number) {
+  for (const t of [m.tokens, m.byStarter[starter].tokens]) {
+    t.cacheRead += Math.round(tokens * 0.9);
+    t.input += Math.round(tokens * 0.02);
+    t.output += Math.round(tokens * 0.03);
+    t.cacheCreation5m += Math.round(tokens * 0.05);
+    t.total = t.cacheRead + t.input + t.output + t.cacheCreation5m + t.cacheCreation1h;
+  }
 }
 
 const HOURS = [9, 10, 10, 11, 11, 13, 14, 14, 15, 15, 16, 17, 20, 21];
@@ -117,6 +128,8 @@ for (let date = start; date <= end; date = addDays(date, 1)) {
     const hour = hours[int(0, hours.length - 1)] as number;
     const turns = int(1, 5) + phase * 2;
     const waitMs = Math.round((30 + rand() ** 2 * (1800 - phase * 400)) * 1000);
+    // More of the work is in sessions tools started after each initiative.
+    const starter = (i * 37) % 100 < 12 + phase * 11 ? "auto" : "human";
     projects[project] ??= emptyMetrics();
     const m = projects[project];
     for (const t of [totals, m]) {
@@ -128,7 +141,9 @@ for (let date = start; date <= end; date = addDays(date, 1)) {
       w.byCategory[category] = (w.byCategory[category] ?? 0) + 1;
       t.byHour[hour] = (t.byHour[hour] ?? 0) + 1;
       t.agentTurns.count += turns;
-      t.agentTurns.durationMs += turns * int(20_000, 120_000);
+      const durationMs = turns * int(20_000, 120_000);
+      t.agentTurns.durationMs += durationMs;
+      t.byStarter[starter].durationMs += durationMs;
     }
     for (const key of ["", project]) {
       const list = waits.get(key) ?? [];
@@ -139,12 +154,7 @@ for (let date = start; date <= end; date = addDays(date, 1)) {
     const tokens = responses * int(30_000, 60_000);
     for (const t of [totals, m]) {
       t.apiResponses += responses;
-      t.tokens.cacheRead += Math.round(tokens * 0.9);
-      t.tokens.input += Math.round(tokens * 0.02);
-      t.tokens.output += Math.round(tokens * 0.03);
-      t.tokens.cacheCreation5m += Math.round(tokens * 0.05);
-      t.tokens.total =
-        t.tokens.cacheRead + t.tokens.input + t.tokens.output + t.tokens.cacheCreation5m + t.tokens.cacheCreation1h;
+      addTokens(t, starter, tokens);
       t.costUsd = Math.round(t.tokens.total * 0.0000006 * 100) / 100;
     }
   }
@@ -155,6 +165,19 @@ for (let date = start; date <= end; date = addDays(date, 1)) {
     t.wait.medianMs = sorted[Math.floor(sorted.length / 2)] ?? null;
     t.wait.p90Ms = sorted[Math.floor(sorted.length * 0.9)] ?? null;
     t.apiResponsesPerIntervention = Math.round((t.apiResponses / t.interventions) * 100) / 100;
+  }
+  // A bot starts to work some days before the second initiative.
+  if (date >= addDays(initiativeB, -5)) {
+    const bot = emptyMetrics();
+    const durationMs = 45 * 60_000;
+    bot.agentTurns = { count: 20, durationMs };
+    bot.byStarter.bot.durationMs = durationMs;
+    addTokens(bot, "bot", 6_000_000);
+    totals.agentTurns.count += 20;
+    totals.agentTurns.durationMs += durationMs;
+    totals.byStarter.bot.durationMs += durationMs;
+    addTokens(totals, "bot", 6_000_000);
+    projects["/home/demo/.orca/bots/helper"] = bot;
   }
   const daily: DailyFile = {
     schemaVersion: DAILY_SCHEMA_VERSION,

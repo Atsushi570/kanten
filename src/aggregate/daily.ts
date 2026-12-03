@@ -2,7 +2,11 @@ import type { KantenEvent, OutcomeEvent, ResponseEvent, Usage } from "../events.
 import { costOf, type Pricing, type PricingSource } from "../pricing/index.ts";
 import { localDateHour } from "../time.ts";
 
-export const DAILY_SCHEMA_VERSION = 1;
+export const DAILY_SCHEMA_VERSION = 2;
+
+/** Who started a session: a person, a tool ("auto"), or a bot, told by its working directory. */
+export const STARTERS = ["human", "auto", "bot"] as const;
+export type Starter = (typeof STARTERS)[number];
 
 export interface Tokens extends Usage {
   total: number;
@@ -38,6 +42,8 @@ export interface Metrics {
   /** Claude Code's turn_duration records: requests the agent worked on, and the time it spent. */
   agentTurns: { count: number; durationMs: number };
   tokens: Tokens;
+  /** The agent's working time and the tokens, by who started the session they belong to. */
+  byStarter: Record<Starter, { durationMs: number; tokens: Tokens }>;
   /** Estimated from the price table. Responses of models not in the table are left out. */
   costUsd: number;
   unpricedResponses: number;
@@ -90,10 +96,65 @@ export interface AggregateOptions {
   /** Null when the cost estimate is turned off. */
   pricing: Pricing | null;
   isExcluded: (project: string) => boolean;
+  /** Who started each session, by `sessionKey`. It must have every session of `events`. */
+  starters: ReadonlyMap<string, Starter>;
   /** Outcome sources that are enabled. Their section is written even on a day with nothing in it. */
   outcomeSources?: OutcomeSource[];
   /** GitHub repositories to count, as the config names them now. */
   includeRepo?: (repo: string) => boolean;
+}
+
+/** Session ids of different logs could be the same, so the key has the log in it. */
+export function sessionKey(e: KantenEvent): string {
+  return `${e.source ?? "claude-code"}:${e.sessionId}`;
+}
+
+/**
+ * Decides who started each session from all of its events, in whatever order they are added. The working
+ * directory of the first event tells a bot; otherwise the first prompt tells a person (`intervention`) from a
+ * tool (`injected`). A session without a prompt, such as a Codex review thread, was started by a tool.
+ * Copies of a row are not dropped here, so the result does not depend on which copy was read first.
+ */
+export class SessionStarters {
+  readonly #sessions = new Map<string, { first: KantenEvent; prompt: KantenEvent | null }>();
+  readonly #isBot: (project: string) => boolean;
+
+  constructor(isBot: (project: string) => boolean) {
+    this.#isBot = isBot;
+  }
+
+  add(e: KantenEvent): void {
+    const key = sessionKey(e);
+    const isPrompt = e.type === "intervention" || e.type === "injected";
+    const s = this.#sessions.get(key);
+    if (!s) {
+      this.#sessions.set(key, { first: e, prompt: isPrompt ? e : null });
+      return;
+    }
+    if (isBefore(e, s.first)) s.first = e;
+    if (isPrompt && (s.prompt === null || isBefore(e, s.prompt))) s.prompt = e;
+  }
+
+  /** The events that decide: the first of each session, and its first prompt. */
+  deciding(): KantenEvent[] {
+    return [...this.#sessions.values()].flatMap(({ first, prompt }) =>
+      prompt === null || prompt === first ? [first] : [first, prompt],
+    );
+  }
+
+  result(): Map<string, Starter> {
+    const starterOf = (first: KantenEvent, prompt: KantenEvent | null): Starter => {
+      if (this.#isBot(first.project)) return "bot";
+      return prompt?.type === "intervention" ? "human" : "auto";
+    };
+    return new Map([...this.#sessions].map(([key, s]) => [key, starterOf(s.first, s.prompt)]));
+  }
+}
+
+/** The id settles rows of the same time, so that the order of reading does not matter. */
+function isBefore(a: KantenEvent, b: KantenEvent): boolean {
+  const d = Date.parse(a.ts) - Date.parse(b.ts);
+  return d < 0 || (d === 0 && a.id < b.id);
 }
 
 /** Build the daily data for `date` from events of that day and around it. Duplicates are dropped here. */
@@ -124,7 +185,10 @@ export function aggregateDay(
   for (const e of ofDay) {
     const source = e.source ?? "claude-code";
     const targets = [totals, builderFor(projects, e.project), builderFor(sources, source)];
-    for (const b of targets) b.sessions.add(`${source}:${e.sessionId}`);
+    const session = sessionKey(e);
+    const starter = opts.starters.get(session);
+    if (starter === undefined) throw new Error(`no starter for session ${session}`);
+    for (const b of targets) b.sessions.add(session);
     switch (e.type) {
       case "intervention": {
         const hour = localDateHour(e.ts, opts.timezone).hour;
@@ -141,11 +205,12 @@ export function aggregateDay(
         for (const b of targets) {
           b.m.agentTurns.count++;
           b.m.agentTurns.durationMs += e.durationMs;
+          b.m.byStarter[starter].durationMs += e.durationMs;
         }
         break;
       case "response": {
         const cost = opts.pricing === null ? 0 : costOf(opts.pricing.table, e.model, e.usage, e.speed);
-        for (const b of targets) b.response(e, cost);
+        for (const b of targets) b.response(e, cost, starter);
         let mm = models.get(e.model);
         if (!mm) {
           mm = { apiResponses: 0, tokens: emptyTokens(), costUsd: 0, priced: opts.pricing !== null && cost !== null };
@@ -263,6 +328,7 @@ class Builder {
     apiResponsesPerIntervention: null,
     agentTurns: { count: 0, durationMs: 0 },
     tokens: emptyTokens(),
+    byStarter: emptyByStarter(),
     costUsd: 0,
     unpricedResponses: 0,
   };
@@ -281,9 +347,10 @@ class Builder {
     else this.waits.push(waitMs);
   }
 
-  response(e: ResponseEvent, cost: number | null) {
+  response(e: ResponseEvent, cost: number | null, starter: Starter) {
     this.m.apiResponses++;
     addTokens(this.m.tokens, e.usage);
+    addTokens(this.m.byStarter[starter].tokens, e.usage);
     if (cost === null) this.m.unpricedResponses++;
     else this.m.costUsd += cost;
   }
@@ -310,6 +377,11 @@ export function percentile(sorted: number[], p: number): number | null {
   const a = sorted[lo] as number;
   const b = sorted[hi] as number;
   return Math.round(a + (b - a) * (pos - lo));
+}
+
+export function emptyByStarter(): Metrics["byStarter"] {
+  const empty = () => ({ durationMs: 0, tokens: emptyTokens() });
+  return { human: empty(), auto: empty(), bot: empty() };
 }
 
 function emptyTokens(): Tokens {

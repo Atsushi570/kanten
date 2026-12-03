@@ -1,3 +1,4 @@
+import { STARTERS, type Starter } from "../aggregate/daily.ts";
 import type { SessionSource } from "../events.ts";
 import { localDateHour } from "../time.ts";
 import {
@@ -40,6 +41,9 @@ const WORK_TYPE_LABEL: Record<string, string> = {
   question: "小さな質問",
   other: "その他",
 };
+/** In the order of the stack, bottom first. The sessions a tool started are in the accent, as the line of their share. */
+const STARTER_LABEL: Record<Starter, string> = { human: "人が始めた", auto: "自動", bot: "bot" };
+const STARTER_COLOR: Record<Starter, string> = { human: "var(--ink)", auto: "var(--accent)", bot: "var(--ink-3)" };
 const WEEKDAYS = ["月", "火", "水", "木", "金", "土", "日"];
 
 export interface PageOptions {
@@ -161,7 +165,7 @@ function viewNav(days: RangeChoice, current: ViewChoice): string {
 
 /**
  * The lead section: the answer to whether the initiatives made the agents run longer on their own, the numbers
- * the rest of the page is read against, and the two weekly charts drawn in the accent color.
+ * the rest of the page is read against, and the weekly charts.
  */
 function weekly(model: Model): string {
   const weeks = model.weeks;
@@ -169,7 +173,6 @@ function weekly(model: Model): string {
   const hasPrs = weeks.some((w) => w.pr !== null);
   const per100 = (w: WeekPoint) => w.pr?.per100 ?? null;
   const fmtPer100 = (v: number | null) => (v === null ? "—" : fmtNum(v, 1));
-  const fmtAuto = (v: number | null) => (v === null ? "—" : fmtNum(v, 1));
   const fmtShare = (v: number | null | undefined) => (v === null || v === undefined ? "—" : fmtPct(v));
   const span = (w: WeekPoint) => `${shortDate(w.from)}〜${shortDate(w.to)}`;
   const weekLabel = (w: WeekPoint) => `${span(w)}の週${w.partial ? `（途中、${w.days} 日分）` : ""}`;
@@ -199,7 +202,6 @@ function weekly(model: Model): string {
         model.weekInitiatives,
         (w, v) =>
           `${weekLabel(w)} 介入 100 回あたりの PR ${fmtPer100(v)}（PR ${w.pr?.merged ?? 0} 件、介入 ${w.pr?.interventions ?? 0} 回）`,
-        "",
       )
     : `<p class="note">GitHub の成果がまだ記録されていない。設定で <code>github.enabled</code> を有効にして <code>kanten collect</code> を実行すると、マージされた PR を数える。</p>`;
 
@@ -213,6 +215,8 @@ function weekly(model: Model): string {
       "介入 100 回あたりの PR",
       "手動でないマージの割合",
       "自走度",
+      ...STARTERS.map((s) => `作業時間（${STARTER_LABEL[s]}）`),
+      ...STARTERS.map((s) => `トークン（${STARTER_LABEL[s]}）`),
     ],
     weeks.map((w) => [
       `${w.from}${w.partial ? "（途中）" : ""}`,
@@ -222,7 +226,9 @@ function weekly(model: Model): string {
       w.pr ? String(w.pr.merged - w.pr.manual) : "—",
       fmtPer100(per100(w)),
       fmtShare(w.pr?.autoShare),
-      fmtAuto(w.autonomy),
+      fmtShare(w.autonomy),
+      ...STARTERS.map((s) => fmtDuration(w.workMs[s])),
+      ...STARTERS.map((s) => String(w.newTokens[s])),
     ]),
   );
   const first = weeks[0] as WeekPoint;
@@ -241,15 +247,20 @@ ${answer.sub ? `<p class="answer-sub">${answer.sub}</p>` : ""}
 <div class="charts">
 <div><h3>介入 100 回あたりのマージされた PR</h3>
 ${prChart}</div>
-<div><h3>自走度（介入 1 回あたりのエージェントのターン）</h3>
+<div><h3>${AUTONOMY_TITLE}</h3>
 ${weekPlot(
   weeks,
   (w) => w.autonomy,
-  niceScale(Math.max(0, ...weeks.map((w) => w.autonomy ?? 0))),
+  // Not below 20%, so that the ticks stay whole percents and a small share does not look large.
+  niceScale(Math.max(0.2, ...weeks.map((w) => w.autonomy ?? 0))),
   model.weekInitiatives,
-  (w, v) => `${weekLabel(w)} 自走度 ${fmtAuto(v)}（介入 ${w.interventions} 回）`,
-  "",
-)}</div>
+  (w, v) =>
+    `${weekLabel(w)} 自走度 ${fmtPct(v)}（作業時間 自動 ${fmtDuration(w.workMs.auto)}、人が始めた ${fmtDuration(w.workMs.human)}）`,
+  fmtPct,
+)}
+<h3>トークン（キャッシュの読み込みを除く）</h3>
+<ul class="legend">${STARTERS.map((s) => `<li><span class="key" style="background:${STARTER_COLOR[s]}"></span>${STARTER_LABEL[s]}</li>`).join("")}</ul>
+${weekTokenPlot(weeks, model.weekInitiatives, weekLabel)}</div>
 </div>
 ${initiativeList(allInitiatives(model))}
 ${table}`,
@@ -279,23 +290,22 @@ export function autonomyAnswer(model: Model): { main: string; sub: string } {
   /** Why an initiative was not compared, as the end of a sentence. */
   const why = (e: AutonomyEffect) => {
     // Without a week before, waiting for the weeks after does not help, so that reason comes first.
-    if (e.before === null && e.after === null && !e.afterPending) return "前にもあとにも介入のある終わった週が無いので";
-    if (e.before === null) return "前に介入のある終わった週が無いので";
+    if (e.before === null && e.after === null && !e.afterPending)
+      return "前にもあとにも作業時間のある終わった週が無いので";
+    if (e.before === null) return "前に作業時間のある終わった週が無いので";
     if (e.afterPending) return "あとの週がまだ終わっていないので";
     const hasNext = effects.some((x) => x.initiative.n > e.initiative.n);
-    return hasNext ? "次の施策までに、介入のある終わった週が無いので" : "あとに介入のある終わった週が無いので";
+    return hasNext ? "次の施策までに、作業時間のある終わった週が無いので" : "あとに作業時間のある終わった週が無いので";
   };
   const pending = effects
     .filter((e) => e.initiative.n > (latest?.initiative.n ?? 0))
     .map((e) => `施策 ${e.initiative.n}（${shortDate(e.initiative.date)}）は、${why(e)}比べていない。`);
   if (latest?.before && latest.after) {
     const { initiative: ini, before, after } = latest;
-    // One decimal, or more when fewer would show the same value on both sides of a clear change.
-    let digits = 1;
-    while (digits < 4 && fmtNum(before.autonomy, digits) === fmtNum(after.autonomy, digits)) digits++;
-    // Past four decimals, two significant digits.
-    const same = fmtNum(before.autonomy, digits) === fmtNum(after.autonomy, digits);
-    const show = (v: number) => (same ? String(Number(v.toPrecision(2))) : fmtNum(v, digits));
+    // Whole percents, or decimals when whole ones would show the same value on both sides of a change.
+    let digits = 0;
+    const show = (v: number) => `${fmtNum(v * 100, digits)}%`;
+    while (digits < 4 && show(before.autonomy) === show(after.autonomy)) digits++;
     const b = show(before.autonomy);
     const a = show(after.autonomy);
     const moved = !isClearChange(before.autonomy, after.autonomy)
@@ -331,7 +341,7 @@ export function autonomyAnswer(model: Model): { main: string; sub: string } {
   }
   return {
     main: esc(
-      `${head}直近の終わった週（${shortDate(lastWeek.from)}〜${shortDate(lastWeek.to)}）の自走度は ${fmtNum(lastWeek.autonomy, 1)}。`,
+      `${head}直近の終わった週（${shortDate(lastWeek.from)}〜${shortDate(lastWeek.to)}）の自走度は ${fmtPct(lastWeek.autonomy)}。`,
     ),
     sub: hint,
   };
@@ -347,10 +357,9 @@ function weekPlot(
   scale: { max: number; ticks: number[] },
   initiatives: NumberedInitiative[],
   tip: (w: WeekPoint, v: number) => string,
-  cls: string,
+  fmtTick = (v: number) => fmtNum(v, scale.max < 5 ? 1 : 0),
 ): string {
   const n = weeks.length;
-  // The weekly charts are the only marks in the accent color.
   const color = "var(--accent)";
   const y = (v: number) => round2(100 - (Math.min(v, scale.max) / scale.max) * 100);
   let solid = "";
@@ -375,13 +384,50 @@ function weekPlot(
     })
     .join("");
   const inner = `<svg class="lines" viewBox="0 0 ${n} 100" preserveAspectRatio="none" aria-hidden="true">${paths}</svg><div class="pts">${points}</div>`;
+  return weekFrame(weeks, scale, inner, initiatives, fmtTick);
+}
+
+/** Tokens of each week without cache reads, stacked by who started the session. The week in progress is faded. */
+function weekTokenPlot(
+  weeks: WeekPoint[],
+  initiatives: NumberedInitiative[],
+  weekLabel: (w: WeekPoint) => string,
+): string {
+  const total = (w: WeekPoint) => STARTERS.reduce((sum, s) => sum + w.newTokens[s], 0);
+  const scale = niceScale(Math.max(0, ...weeks.map(total)));
+  const cols = weeks
+    .map((w) => {
+      const tip = [
+        `${weekLabel(w)} ${fmtTokens(total(w))} トークン`,
+        ...STARTERS.map((s) => `${STARTER_LABEL[s]} ${fmtTokens(w.newTokens[s])}`),
+      ].join("\n");
+      const segs = STARTERS.filter((s) => w.newTokens[s] > 0)
+        .map(
+          (s) =>
+            `<span class="seg" style="height:${pct(w.newTokens[s] / scale.max)};background:${STARTER_COLOR[s]}"></span>`,
+        )
+        .join("");
+      return `<div class="col${w.partial ? " part" : ""}" title="${esc(tip)}">${segs}</div>`;
+    })
+    .join("");
+  const inner = `<div class="bars" style="--n:${weeks.length}">${cols}</div>`;
+  return weekFrame(weeks, scale, inner, initiatives, fmtTokens);
+}
+
+/** The frame of a weekly chart: the weeks and the initiatives are at the same places on each. */
+function weekFrame(
+  weeks: WeekPoint[],
+  scale: { max: number; ticks: number[] },
+  inner: string,
+  initiatives: NumberedInitiative[],
+  fmtTick: (v: number) => string,
+): string {
   return plotFrame(
     weeks.map((w) => w.from),
     scale,
     inner,
     initiatives,
-    (v) => fmtNum(v, scale.max < 5 ? 1 : 0),
-    cls,
+    fmtTick,
     // An initiative is drawn at the start of its day within its week, as on the daily charts.
     (date) => {
       const i = weeks.findIndex((w) => w.from === mondayOf(date));
@@ -482,7 +528,6 @@ function plotFrame(
   inner: string,
   initiatives: NumberedInitiative[],
   fmtTick: (v: number) => string,
-  cls = "",
   /** Where an initiative's line goes, in columns from the left. By default the start of its date's column. */
   columnOf: (date: string) => number | null = (date) => {
     const i = dates.indexOf(date);
@@ -503,7 +548,7 @@ function plotFrame(
   const every = Math.max(1, Math.ceil(n / 6));
   const labels = dates.map((d, i) => `<span>${(n - 1 - i) % every === 0 ? esc(shortDate(d)) : ""}</span>`).join("");
   return `<div class="plot-wrap">
-<div class="plot${cls}">${ticks}${inner}${marks}</div>
+<div class="plot">${ticks}${inner}${marks}</div>
 <div class="xaxis" style="--n:${n}" aria-hidden="true">${labels}</div>
 </div>`;
 }
@@ -520,15 +565,12 @@ const SHARE_SERIES: Series[] = [
   { key: "extraneousShare", label: "余計な介入の割合", color: "var(--x2)" },
   { key: "lateNightShare", label: "深夜の介入の割合", color: "var(--ink)" },
 ];
+const AUTONOMY_TITLE = "自走度（作業時間のうち、自動で始まったセッションの割合）";
 const AUTONOMY_SERIES: Series[] = [{ key: "autonomy", label: "自走度", color: "var(--ink)" }];
 
 function trendChart(model: Model): string {
   const t = model.trend;
   const fmtRatio = (v: number | null) => (v === null ? "—" : fmtPct(v));
-  const fmtAuto = (v: number | null) => (v === null ? "—" : fmtNum(v, 1));
-  // Faded days may jump far above the rest; the axis follows the averages and the days that are not faded,
-  // and the points above it are drawn as arrows at the top.
-  const autoMax = Math.max(0, ...t.flatMap((p) => [p.avg.autonomy ?? 0, p.low ? 0 : (p.day.autonomy ?? 0)]));
   const shareSeries = SHARE_SERIES.map((s) =>
     s.key === "lateNightShare" ? { ...s, label: `深夜（${hoursLabel(model.kpi.lateNightHours)}）の介入の割合` } : s,
   );
@@ -550,8 +592,8 @@ function trendChart(model: Model): string {
       fmtRatio(p.avg.extraneousShare),
       fmtRatio(p.day.lateNightShare),
       fmtRatio(p.avg.lateNightShare),
-      fmtAuto(p.day.autonomy),
-      fmtAuto(p.avg.autonomy),
+      fmtRatio(p.day.autonomy),
+      fmtRatio(p.avg.autonomy),
     ]),
   );
   return sec(
@@ -559,9 +601,9 @@ function trendChart(model: Model): string {
     "比率と自走度の推移",
     `<h3 class="flush">割合</h3>
 ${lineLegend(shareSeries)}
-${linePlot(t, shareSeries, { max: 1, ticks: [0, 0.25, 0.5, 0.75, 1] }, model.initiatives, fmtPct, fmtRatio)}
-<h3>自走度（介入 1 回あたりのエージェントのターン）</h3>
-${linePlot(t, AUTONOMY_SERIES, niceScale(autoMax), model.initiatives, (v) => fmtNum(v, 1), fmtAuto)}
+${linePlot(t, shareSeries, model.initiatives, fmtRatio)}
+<h3>${AUTONOMY_TITLE}</h3>
+${linePlot(t, AUTONOMY_SERIES, model.initiatives, fmtRatio)}
 ${table}`,
   );
 }
@@ -573,19 +615,17 @@ function lineLegend(series: Series[]): string {
 }
 
 /**
- * The moving averages as lines and the days as points. The lines are an SVG stretched over the plot, with
+ * Shares from 0 to 100%: the moving averages as lines and the days as points. The lines are an SVG stretched over the plot, with
  * strokes that keep their width; the points are boxes placed over it, so they stay round at any width.
  */
 function linePlot(
   trend: TrendPoint[],
   series: Series[],
-  scale: { max: number; ticks: number[] },
   initiatives: NumberedInitiative[],
-  fmtTick: (v: number) => string,
   fmtValue: (v: number | null) => string,
 ): string {
   const n = trend.length;
-  const y = (v: number) => Math.max(0, 100 - (Math.min(v, scale.max) / scale.max) * 100);
+  const y = (v: number) => 100 - v * 100;
   const paths = series
     .map((s) => {
       let d = "";
@@ -608,19 +648,17 @@ function linePlot(
         const v = p.day[s.key];
         if (v === null) return "";
         const tip = `${p.date}（${weekday(p.date)}） ${s.label} ${fmtValue(v)}（${WINDOW_DAYS} 日の平均 ${fmtValue(p.avg[s.key])}） 介入 ${p.interventions}`;
-        // A value above the axis is drawn as an arrow at the top, so it does not read as the top value.
-        const over = v > scale.max;
-        return `<span class="pt${p.low ? " low" : ""}${over ? " over" : ""}" style="left:${pct((i + 0.5) / n)};bottom:${pct(1 - y(v) / 100)};background:${s.color}" title="${esc(tip)}"></span>`;
+        return `<span class="pt${p.low ? " low" : ""}" style="left:${pct((i + 0.5) / n)};bottom:${pct(1 - y(v) / 100)};background:${s.color}" title="${esc(tip)}"></span>`;
       }),
     )
     .join("");
   const inner = `<svg class="lines" viewBox="0 0 ${n} 100" preserveAspectRatio="none" aria-hidden="true">${paths}</svg><div class="pts">${points}</div>`;
   return plotFrame(
     trend.map((p) => p.date),
-    scale,
+    { max: 1, ticks: [0, 0.25, 0.5, 0.75, 1] },
     inner,
     initiatives,
-    fmtTick,
+    fmtPct,
   );
 }
 
@@ -646,7 +684,11 @@ function howToRead(model: Model): string {
   const items: [string, string][] = [
     [
       "自動化の進み具合",
-      `週は月曜から日曜までで、点はその週の介入をまとめた値である（移動平均ではない）。白抜きの点と破線は、まだ終わっていない今週の値である。施策の前後は、施策の日が週の途中ならその週を除き、前とあとの終わった週を ${EFFECT_WEEKS} 週まで比べる。施策の日が月曜なら、その週はあとに入れる。前とあとの週は、隣の施策の日で区切る。`,
+      `週は月曜から日曜までで、点はその週の介入をまとめた値である（移動平均ではない）。白抜きの点と破線、薄い棒は、まだ終わっていない今週の値である。施策の前後は、施策の日が週の途中ならその週を除き、前とあとの終わった週を ${EFFECT_WEEKS} 週まで比べる。施策の日が月曜なら、その週はあとに入れる。前とあとの週は、隣の施策の日で区切る。`,
+    ],
+    [
+      "自走度",
+      "自走度は、エージェントの作業時間のうち、自動で始まったセッションの割合である。セッションの最初の指示を人が打っていれば「人が始めた」、自動化ツールが差し込んでいれば「自動」とする。bot のセッションは作業ディレクトリで見分け、自走度の分子にも分母にも入れない。自走度には、Claude Code と Codex が作業時間を記録した分だけが入る。",
     ],
     [
       "増減の書き方",
@@ -666,13 +708,16 @@ function howToRead(model: Model): string {
     ],
     [
       "日ごとのグラフ",
-      `線は ${WINDOW_DAYS} 日の移動平均（${WINDOW_DAYS} 日の介入をまとめた割合）、点はその日の値である。介入が ${model.kpi.lowDayInterventions} 件未満の日は、その日の点と、割合で見るときの棒を薄く表示する。軸の上端を超える点は、上端に ▲ で示す。丸の中の数字は施策の日で、施策の名前は上段の一覧にある。`,
+      `線は ${WINDOW_DAYS} 日の移動平均（${WINDOW_DAYS} 日の分子と分母をそれぞれ足してから割った割合）、点はその日の値である。介入が ${model.kpi.lowDayInterventions} 件未満の日は、その日の点と、割合で見るときの棒を薄く表示する。丸の中の数字は施策の日で、施策の名前は上段の一覧にある。`,
     ],
     [
       "利用上限の使用率",
       "使用率は、プランの利用上限に対する割合である。上限はトークン数では公開されていない。Codex の値は <code>kanten collect</code> を実行したときに取り込む。週の枠の線は記録した使用率をつないだもので、週の枠がリセットされると 0 から始まる。別のアカウントでも使っていると、リセットの時刻が違う枠の線が並ぶ。枠の中では使用率は下がらないので、古い値の記録では線を下げない。表はその日の最後の値で、枠が複数ある日はリセットの早い枠から「/」で区切る。",
     ],
-    ["トークン", "キャッシュは、キャッシュへの書き込みと読み込みの合計である。"],
+    [
+      "トークン",
+      "上段のグラフは、キャッシュの読み込みを除いた、入力・出力・キャッシュへの書き込みの合計である。「プランの利用状況」のキャッシュは、キャッシュへの書き込みと読み込みの合計である。",
+    ],
   ];
   return `<section class="howto" aria-labelledby="h-howto">
 <h2 id="h-howto">読み方</h2>
@@ -1039,7 +1084,7 @@ export function esc(s: string): string {
 
 /**
  * The two color schemes the owner chooses between. Both share the ink and the surfaces; they differ in the one
- * accent, used only for the weekly lines of the lead section, and in the hue whose four steps are the extraneous
+ * accent, used only in the lead section, and in the hue whose four steps are the extraneous
  * interventions. Each was checked with the dataviz validator in light and dark: the accent and the middle step as
  * categorical colors, the steps as an ordinal ramp.
  *
@@ -1069,7 +1114,7 @@ const FAVICON = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><re
 
 /*
  * The page is drawn in one ink, as on paper. The ink also draws the data that needs no attention; one hue in four
- * steps carries the extraneous interventions, and the accent is kept for the weekly lines at the top. The heatmap
+ * steps carries the extraneous interventions, and the accent is kept for the weekly charts at the top. The heatmap
  * is the ink in five steps. Claude Code and Codex are the one pair told apart by hue, as their lines cross; the two
  * colors were checked with the dataviz validator as categorical colors in light and dark. The logo and the section headings are set in a Mincho face, the rest in a Gothic one,
  * both from the fonts on the machine: the page loads no web font.
@@ -1133,6 +1178,7 @@ a:focus-visible,summary:focus-visible{outline:2px solid var(--text);outline-offs
 .col{display:flex;flex-direction:column-reverse;min-width:0;width:100%;max-width:24px;justify-self:center}
 .col:hover{background:var(--surface-2)}
 .col.low{opacity:.35}
+.col.part{opacity:.55}
 .key.line{height:2px;width:1rem;vertical-align:4px;border-radius:1px}
 .lines{position:absolute;inset:0;width:100%;height:100%;overflow:visible}
 .lines path{fill:none;stroke-width:2;vector-effect:non-scaling-stroke;stroke-linejoin:round;stroke-linecap:round}
@@ -1143,7 +1189,6 @@ a:focus-visible,summary:focus-visible{outline:2px solid var(--text);outline-offs
 .pt.low{opacity:.3}
 .pt.open{background:var(--surface)}
 .lines path.dash{stroke-dasharray:4 4}
-.pt.over{width:0;height:0;border-radius:0;background:none!important;border:5px solid transparent;border-top:0;border-bottom:9px solid var(--text-2);margin:0 0 -2px -5px}
 .seg{display:block;border-top:2px solid var(--surface)}
 .col .seg:last-child{border-radius:4px 4px 0 0}
 .mark{position:absolute;top:-6px;bottom:0;border-left:1px solid var(--text-2);pointer-events:auto}

@@ -2,6 +2,7 @@
   "timezone": "America/Denver",
   "since": "2026-01-01",
   "excludeProjects": ["~/private/**", "/work/clients/*/confidential"],
+  "botProjects": ["**/.orca/bots/**"],
   "awayThresholdMinutes": 480,
   "pricing": { "enabled": true, "fetch": true },
   "claudeCode": {

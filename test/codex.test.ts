@@ -203,6 +203,25 @@ test("Codex is read only when enabled, and a missing sessions directory fails th
   assert.deepEqual(failed.errors, [`codex: log directory not found: ${missing}`]);
 });
 
+test("Codex work is split by who started the thread; a review thread is a tool's", async () => {
+  const { root, config } = setup();
+  write(join(root, "codex/sessions/2026/11/13/rollout-2026-11-13T20-00-00-thread-n.jsonl"), [
+    meta(at("20:00:00"), "thread-n", "/work/alpha"),
+    started(at("20:00:01"), "n1", "user"),
+    userMessage(at("20:00:01"), "n1", "親から: made-up note"),
+    complete(at("20:00:03"), "n1", 2_000),
+  ]);
+  await collect(config);
+  const t = daily(config, "2026-11-13").totals;
+  assert.equal(t.injectedPrompts, 3); // t2, e1 and the parent's note
+  // thread-p and thread-o; its injected t2 does not change who started thread-p.
+  assert.equal(t.byStarter.human.durationMs, 29_000 + 30_000 + 60_000 + 9_000);
+  // codex exec, the review thread and the thread a parent agent's note started.
+  assert.equal(t.byStarter.auto.durationMs, 5_000 + 5_000 + 2_000);
+  assert.equal(t.byStarter.bot.durationMs, 0);
+  assert.equal(t.byStarter.auto.tokens.total, 105 + 205);
+});
+
 test("injected-prompt rules for Codex come from its own setting", async () => {
   const { config } = setup({ injectedPrompts: ["Only the"], useDefaultInjectedPrompts: false });
   await collect(config);
