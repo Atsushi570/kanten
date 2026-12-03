@@ -661,3 +661,30 @@ test("after a change of time zone no day counts events of another day", async ()
   assert.equal(daily(config, "2026-11-13").totals.interventions, 0);
   assert.equal(daily(config, "2026-11-14").totals.interventions, 1);
 });
+
+test("a day whose events are gone keeps its counts, whatever makes its daily file be written again", async () => {
+  const { config, write } = starterSetup({
+    z: [
+      prompt("z", "z1", "2026-11-13T10:00:00.000Z", "/work/a", "One"),
+      prompt("z", "z2", "2026-11-14T10:00:00.000Z", "/work/a", "Two"),
+    ],
+  });
+  await collect(config);
+  const lost = dailyFiles(config)["2026-11-13.json"];
+  write("z", []);
+  rmSync(join(config.dataDir, "events", "2026-11-13.jsonl"));
+  // An outcome on that day makes it be written again too.
+  const merge = { id: "github:pr:x", ts: "2026-11-13T12:00:00Z", type: "merge", source: "github", repo: "o/r" };
+  mkdirSync(join(config.dataDir, "outcomes"));
+  writeFileSync(
+    join(config.dataDir, "outcomes", "2026-11-13.jsonl"),
+    `${JSON.stringify({ ...merge, manual: true, checkToMergeMs: null })}\n`,
+  );
+  const warnings: string[] = [];
+  const result = await collect({ ...config, timezone: "Asia/Tokyo" }, { warn: (m) => warnings.push(m) });
+  assert.equal(result.rebuilt, true);
+  await collect(config, { rebuild: true });
+  assert.equal(dailyFiles(config)["2026-11-13.json"], lost);
+  assert.equal(daily(config, "2026-11-14").totals.interventions, 1);
+  assert.ok(warnings.some((w) => w.startsWith("2026-11-13: kept")));
+});

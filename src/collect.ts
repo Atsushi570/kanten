@@ -241,9 +241,14 @@ export async function collect(config: Config, opts: CollectOptions = {}): Promis
     mkdirSync(join(dataDir, "daily"), { recursive: true });
     for (const day of days) {
       const around = [addDays(day, -1), day, addDays(day, 1)];
+      const events = around.flatMap((d) => readJsonl<KantenEvent>(eventsFile(dataDir, d)));
+      if (cannotRemake(dataDir, day, tz, events)) {
+        warn(`${day}: kept the daily file as it was: the events it was made from are gone`);
+        continue;
+      }
       const daily = aggregateDay(
         day,
-        around.flatMap((d) => readJsonl<KantenEvent>(eventsFile(dataDir, d))),
+        events,
         {
           timezone: tz,
           awayThresholdMinutes: config.awayThresholdMinutes,
@@ -276,18 +281,35 @@ export async function collect(config: Config, opts: CollectOptions = {}): Promis
 }
 
 /**
- * Every local day with an event, and the days written in another time zone beside events: the events of such a
- * day may all be on the next one now. A daily file without events to make it from is left as it is.
+ * Every local day with an event, and the days written in another time zone: their events may all be on the next
+ * day now.
  */
 function storedDays(dataDir: string, tz: string): string[] {
   const days = new Set<string>();
   eachStoredEvent(dataDir, (e) => days.add(localDateHour(e.ts, tz).date));
-  for (const day of dailyDates(dataDir)) {
-    if (days.has(day) || ![-1, 0, 1].some((n) => existsSync(eventsFile(dataDir, addDays(day, n))))) continue;
-    const old = JSON.parse(readFileSync(dailyFile(dataDir, day), "utf8")) as Daily;
-    if (old.timezone !== tz) days.add(day);
-  }
+  for (const day of dailyDates(dataDir)) if (readDaily(dataDir, day)?.timezone !== tz) days.add(day);
   return [...days];
+}
+
+/**
+ * Whether the daily file there is would lose counts that cannot be made again: it counted sessions, and no event
+ * of its day, by the time zone it was written in or the one now, is kept.
+ */
+function cannotRemake(dataDir: string, day: string, tz: string, around: KantenEvent[]): boolean {
+  const has = (zone: string) => around.some((e) => localDateHour(e.ts, zone).date === day);
+  if (!existsSync(dailyFile(dataDir, day)) || has(tz)) return false;
+  const old = readDaily(dataDir, day);
+  if (old?.totals?.sessions === 0) return false;
+  // A file without a time zone is damaged, and may hold counts too.
+  return old?.timezone === undefined || !has(old.timezone);
+}
+
+function readDaily(dataDir: string, day: string): Daily | null {
+  try {
+    return JSON.parse(readFileSync(dailyFile(dataDir, day), "utf8")) as Daily;
+  } catch {
+    return null;
+  }
 }
 
 /**

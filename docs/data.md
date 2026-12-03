@@ -374,7 +374,7 @@ JSON で書き、`--config` で場所を渡す。渡さなければ `$XDG_CONFIG
 | `orca.command` | `"orca"` | 実行する `orca` のパス |
 | `orca.completedStatuses` | `["completed"]` | 完了とみなすワークスペースの状態 |
 
-`timezone`・`awayThresholdMinutes`・`excludeProjects`・`botProjects`・`pricing.enabled` を変えると、次の実行で、保存済みの `events/` から日ごとのデータを全部作り直す。そのとき警告を 1 行出す。`--rebuild` も同じ作り直しをする。どちらも、成果だけがある日の日ごとのデータも作り直す。`events/`・`session-starts.jsonl`・`outcomes/`・`limits/` は消さない。作り直す元の出来事が無い日のファイルも、そのまま残す。
+`timezone`・`awayThresholdMinutes`・`excludeProjects`・`botProjects`・`pricing.enabled` を変えると、次の実行で、保存済みの `events/` から日ごとのデータを全部作り直す。そのとき警告を 1 行出す。`--rebuild` も同じ作り直しをする。どちらも、成果だけがある日の日ごとのデータも作り直す。`events/`・`session-starts.jsonl`・`outcomes/`・`limits/` は消さない。作り直す元の出来事が `events/` に無い日は、介入などの数が入っている日ごとのファイルを上書きせずに残し、警告を出す。そのファイルの成果の欄も更新しない。
 
 ログを読むときに使う項目（`since`・`claudeCode`・`codex`・`classify`）を変えると、まだ読んでいない行から新しい設定で読む。すでに読んだ行には当たらない。`excludeProjects` に足したプロジェクトは、すでに読んだ分も集計から外れるが、`events/` には残る。外したプロジェクトの、対象外だった間に読んだ行は、後から入らない。過去のログを新しい設定で読みたいときは、別の `dataDir` を指定して `collect` を実行する。`github.enabled` か `orca.enabled` を変えると、成果のある日の日ごとのデータを全部作り直し、`outcomes` の欄を今有効な収集元だけにする。`github.repos` か `github.excludeRepos` を変えると、すでに書いた PR は今の設定で数え直し、次の検索は 1 回目と同じ日から始める。
 
